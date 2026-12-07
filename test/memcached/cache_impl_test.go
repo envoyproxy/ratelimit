@@ -898,3 +898,270 @@ func TestMemcachedNegativeHitsSkipsOverLimitCheck(t *testing.T) {
 	assert.Equal(uint64(0), limits[0].Stats.OverLimit.Value())
 	assert.Equal(uint64(0), limits[0].Stats.OverLimitWithLocalCache.Value())
 }
+
+func TestMemcachedQuotaModeCheck(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	localCache := freecache.NewCache(1024 * 1024)
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, localCache, sm, 0.8, "", false, time.Thursday, 0)
+
+	// Cached over-limit key should fast-path without calling GetMulti.
+	assert.NoError(localCache.Set([]byte("domain_cached_val_1234"), []byte{}, 60))
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).MaxTimes(5)
+	client.EXPECT().GetMulti([]string{
+		"domain_key_value_1234",
+		"domain_dup_val_1234",
+		"domain_dup_val_1234",
+	}).Return(getMultiResult(map[string]int{
+		"domain_key_value_1234": 8,
+		"domain_dup_val_1234":   6,
+	}), nil)
+
+	// No Increment, Add, or Decrement calls are expected.
+	request := common.NewRateLimitRequestWithPerDescriptorHitsAddend(
+		"domain",
+		[][][2]string{
+			{{"key", "value"}},
+			{{"dup", "val"}},
+			{{"dup", "val"}},
+			{{"cached", "val"}},
+		},
+		[]uint64{5, 3, 3, 1},
+	)
+	request.QuotaMode = pb.QuotaMode_CHECK
+	limits := []*config.RateLimit{
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("dup_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("dup_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("cached_val"), false, false, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+	cache.Flush()
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	assert.Equal(uint32(2), result[0].LimitRemaining)
+	// Duplicate keys are evaluated independently against the snapshot count (6 + 3 <= 10).
+	assert.Equal(pb.RateLimitResponse_OK, result[1].Code)
+	assert.Equal(uint32(4), result[1].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
+	assert.Equal(uint32(4), result[2].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[3].Code)
+	assert.Equal(uint32(0), result[3].LimitRemaining)
+
+	// CHECK must never populate localCache or mutate per-limit stats.
+	_, err := localCache.Get([]byte("domain_key_value_1234"))
+	assert.Error(err)
+	for _, limit := range limits {
+		assert.Equal(uint64(0), limit.Stats.TotalHits.Value())
+		assert.Equal(uint64(0), limit.Stats.OverLimit.Value())
+		assert.Equal(uint64(0), limit.Stats.OverLimitWithLocalCache.Value())
+		assert.Equal(uint64(0), limit.Stats.NearLimit.Value())
+		assert.Equal(uint64(0), limit.Stats.WithinLimit.Value())
+	}
+}
+
+func TestMemcachedQuotaModeConsumeAndCheckAndConsume(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	localCache := freecache.NewCache(1024 * 1024)
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, localCache, sm, 0.8, "", false, time.Thursday, 0)
+
+	// Pre-populate localCache for the first key; CONSUME must bypass it and still increment.
+	assert.NoError(localCache.Set([]byte("domain_over_val_1234"), []byte{}, 60))
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).MaxTimes(10)
+	client.EXPECT().GetMulti([]string{
+		"domain_over_val_1234",
+		"domain_zero_val_1234",
+		"domain_neg_val_1234",
+		"domain_negzero_val_1234",
+		"domain_trip_val_1234",
+	}).Return(getMultiResult(map[string]int{
+		"domain_over_val_1234":    12,
+		"domain_zero_val_1234":    4,
+		"domain_neg_val_1234":     15,
+		"domain_negzero_val_1234": 3,
+		"domain_trip_val_1234":    8,
+	}), nil)
+	client.EXPECT().Increment("domain_over_val_1234", uint64(3)).Return(uint64(15), nil)
+	client.EXPECT().Decrement("domain_neg_val_1234", uint64(2)).Return(uint64(13), nil)
+	client.EXPECT().Increment("domain_trip_val_1234", uint64(4)).Return(uint64(12), nil)
+
+	request := common.NewRateLimitRequestWithNegativeHits(
+		"domain",
+		[][][2]string{
+			{{"over", "val"}},
+			{{"zero", "val"}},
+			{{"neg", "val"}},
+			{{"negzero", "val"}},
+			{{"trip", "val"}},
+		},
+		[]uint64{3, 0, 2, 0, 4},
+		[]bool{false, false, true, true, false},
+	)
+	request.QuotaMode = pb.QuotaMode_CONSUME
+	limits := []*config.RateLimit{
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("over_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("zero_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("neg_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("negzero_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("trip_val"), false, false, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+	cache.Flush()
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	assert.Equal(uint32(0), result[0].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[1].Code)
+	assert.Equal(uint32(6), result[1].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
+	assert.Equal(uint32(0), result[2].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[3].Code)
+	assert.Equal(uint32(7), result[3].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[4].Code)
+	assert.Equal(uint32(0), result[4].LimitRemaining)
+
+	_, err := localCache.Get([]byte("domain_trip_val_1234"))
+	assert.NoError(err)
+	assert.Equal(uint64(3), limits[0].Stats.TotalHits.Value())
+	assert.Equal(uint64(3), limits[0].Stats.OverLimit.Value())
+	assert.Equal(uint64(2), limits[2].Stats.TotalNegativeHits.Value())
+
+	// Explicit CHECK_AND_CONSUME matches DEFAULT behavior (reads and honors localCache).
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).MaxTimes(3)
+	cacRequest := common.NewRateLimitRequest("domain", [][][2]string{{{"trip", "val"}}}, 1)
+	cacRequest.QuotaMode = pb.QuotaMode_CHECK_AND_CONSUME
+	cacLimit := config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("trip_cac"), false, false, false, "", nil, false)
+	cacResult := cache.DoLimit(context.Background(), cacRequest, []*config.RateLimit{cacLimit})
+	cache.Flush()
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, cacResult[0].Code)
+	assert.Equal(uint32(0), cacResult[0].LimitRemaining)
+	assert.Equal(uint64(1), cacLimit.Stats.OverLimitWithLocalCache.Value())
+}
+
+// A refund that is predicted to bring the counter back under the limit must clear
+// the over-limit entry in the local cache, so that a later CHECK reads the counter.
+func TestMemcachedQuotaModeRefundEvictsLocalCache(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	localCache := freecache.NewCache(1024 * 1024)
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, localCache, sm, 0.8, "", false, time.Thursday, 0)
+
+	// Both keys were marked over the limit by an earlier overshoot.
+	assert.NoError(localCache.Set([]byte("domain_a_val_1234"), []byte{}, 60))
+	assert.NoError(localCache.Set([]byte("domain_b_val_1234"), []byte{}, 60))
+
+	descriptors := [][][2]string{{{"a", "val"}}, {{"b", "val"}}}
+	limits := []*config.RateLimit{
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("a_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("b_val"), false, false, false, "", nil, false),
+	}
+
+	// The refund brings key a to 8, under the limit, and leaves key b at 13.
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).AnyTimes()
+	client.EXPECT().GetMulti([]string{"domain_a_val_1234", "domain_b_val_1234"}).Return(
+		getMultiResult(map[string]int{"domain_a_val_1234": 13, "domain_b_val_1234": 15}), nil,
+	)
+	client.EXPECT().Decrement("domain_a_val_1234", uint64(5)).Return(uint64(8), nil)
+	client.EXPECT().Decrement("domain_b_val_1234", uint64(2)).Return(uint64(13), nil)
+
+	refund := common.NewRateLimitRequestWithNegativeHits("domain", descriptors, []uint64{5, 2}, []bool{true, true})
+	refund.QuotaMode = pb.QuotaMode_CONSUME
+	result := cache.DoLimit(context.Background(), refund, limits)
+	cache.Flush()
+
+	assert.Equal(pb.RateLimitResponse_OK, result[0].Code)
+	assert.Equal(uint32(2), result[0].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[1].Code)
+	assert.Equal(uint32(0), result[1].LimitRemaining)
+	_, err := localCache.Get([]byte("domain_a_val_1234"))
+	assert.Error(err)
+	_, err = localCache.Get([]byte("domain_b_val_1234"))
+	assert.NoError(err)
+
+	// CHECK reads key a from memcached and answers key b from the local cache.
+	client.EXPECT().GetMulti([]string{"domain_a_val_1234"}).Return(
+		getMultiResult(map[string]int{"domain_a_val_1234": 8}), nil,
+	)
+	check := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", descriptors, []uint64{1, 1})
+	check.QuotaMode = pb.QuotaMode_CHECK
+	result = cache.DoLimit(context.Background(), check, limits)
+	cache.Flush()
+
+	assert.Equal(pb.RateLimitResponse_OK, result[0].Code)
+	assert.Equal(uint32(2), result[0].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[1].Code)
+	assert.Equal(uint32(0), result[1].LimitRemaining)
+}
+
+func TestMemcachedQuotaModeCheckEdgeCases(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	localCache := freecache.NewCache(1024 * 1024)
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, localCache, sm, 0.8, "", false, time.Thursday, 0)
+
+	assert.NoError(localCache.Set([]byte("domain_shadow_val_1234"), []byte{}, 60))
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).AnyTimes()
+	// The memcached backend fails open: a failed read counts as an empty counter.
+	// CHECK follows the other modes here, and it still schedules no write.
+	client.EXPECT().GetMulti([]string{"domain_key_value_1234"}).Return(nil, memcache.ErrNoServers)
+
+	request := common.NewRateLimitRequestWithPerDescriptorHitsAddend(
+		"domain",
+		[][][2]string{
+			{{"unmatched", "val"}},
+			{{"shadow", "val"}},
+			{{"key", "value"}},
+		},
+		[]uint64{1, 1, 2},
+	)
+	request.QuotaMode = pb.QuotaMode_CHECK
+	limits := []*config.RateLimit{
+		nil,
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("shadow_val"), false, true, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, false, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+	cache.Flush()
+
+	// A descriptor without a limit is OK and carries no limit.
+	assert.Equal(pb.RateLimitResponse_OK, result[0].Code)
+	assert.Nil(result[0].CurrentLimit)
+	// Shadow mode rewrites the local cache hit to OK without counting it.
+	assert.Equal(pb.RateLimitResponse_OK, result[1].Code)
+	assert.Equal(uint32(0), result[1].LimitRemaining)
+	assert.Equal(uint64(0), limits[1].Stats.ShadowMode.Value())
+	assert.Equal(uint64(0), limits[1].Stats.OverLimitWithLocalCache.Value())
+	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
+	assert.Equal(uint32(10), result[2].LimitRemaining)
+}

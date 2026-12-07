@@ -941,3 +941,361 @@ func TestOverLimitWithStopCacheKeyIncrementWhenOverlimitConfig(t *testing.T) {
 	// Check the local cache stats.
 	t.Run("TestLocalCacheStats_2", testLocalCacheStats(localCacheScopeName, localCacheStats, statsStore, sink, 0, 6, 6, 0, 1))
 }
+
+func TestRedisQuotaModeCheck(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	client := mock_redis.NewMockClient(controller)
+	perSecondClient := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	localCache := freecache.NewCache(1024 * 1024)
+	// Enable stopCacheKeyIncrementWhenOverlimit to ensure CHECK still issues only one GET pipeline.
+	cache := redis.NewFixedRateLimitCacheImpl(client, perSecondClient, timeSource, rand.New(rand.NewSource(1)), 0, localCache, 0.8, "", sm, true, false, time.Thursday, 0)
+
+	assert.NoError(localCache.Set([]byte("domain_cached_val_1200"), []byte{}, 60))
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).MaxTimes(6)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_key_value_1200").SetArg(1, uint64(8)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_dup_val_1200").SetArg(1, uint64(6)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_dup_val_1200").SetArg(1, uint64(6)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeDo(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	perSecondClient.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_sec_val_1234").SetArg(1, uint64(2)).DoAndReturn(pipeAppend)
+	perSecondClient.EXPECT().PipeDo(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	request := common.NewRateLimitRequestWithPerDescriptorHitsAddend(
+		"domain",
+		[][][2]string{
+			{{"key", "value"}},
+			{{"dup", "val"}},
+			{{"dup", "val"}},
+			{{"cached", "val"}},
+			{{"sec", "val"}},
+		},
+		[]uint64{5, 3, 3, 1, 2},
+	)
+	request.QuotaMode = pb.QuotaMode_CHECK
+	limits := []*config.RateLimit{
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("key_value"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("dup_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("dup_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("cached_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(5, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("sec_val"), false, false, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	assert.Equal(uint32(2), result[0].LimitRemaining)
+	// Duplicate cache keys are evaluated independently against current count (6 + 3 <= 10).
+	assert.Equal(pb.RateLimitResponse_OK, result[1].Code)
+	assert.Equal(uint32(4), result[1].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
+	assert.Equal(uint32(4), result[2].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[3].Code)
+	assert.Equal(uint32(0), result[3].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[4].Code)
+	assert.Equal(uint32(3), result[4].LimitRemaining)
+
+	_, err := localCache.Get([]byte("domain_key_value_1200"))
+	assert.Error(err)
+	for _, limit := range limits {
+		assert.Equal(uint64(0), limit.Stats.TotalHits.Value())
+		assert.Equal(uint64(0), limit.Stats.OverLimit.Value())
+		assert.Equal(uint64(0), limit.Stats.OverLimitWithLocalCache.Value())
+		assert.Equal(uint64(0), limit.Stats.NearLimit.Value())
+		assert.Equal(uint64(0), limit.Stats.WithinLimit.Value())
+	}
+}
+
+func TestRedisQuotaModeConsumeAndCheckAndConsume(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	localCache := freecache.NewCache(1024 * 1024)
+	// Enable stopCacheKeyIncrementWhenOverlimit to confirm CONSUME updates unconditionally.
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, localCache, 0.8, "", sm, true, false, time.Thursday, 0)
+
+	assert.NoError(localCache.Set([]byte("domain_over_val_1234"), []byte{}, 60))
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).MaxTimes(10)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "INCRBY", "domain_over_val_1234", uint64(3)).SetArg(1, uint64(15)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), nil, "EXPIRE", "domain_over_val_1234", int64(1)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "INCRBY", "domain_trip_val_1234", uint64(4)).SetArg(1, uint64(12)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), nil, "EXPIRE", "domain_trip_val_1234", int64(1)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppendWithRoutingKey(gomock.Any(), "domain_neg_val_1234", gomock.Any(), "EVAL", limiter.DecrementScript, 1, "domain_neg_val_1234", uint64(2), int64(1)).SetArg(2, uint64(13)).DoAndReturn(pipeAppendWithRoutingKey)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_zero_val_1234").SetArg(1, uint64(4)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_negzero_val_1234").SetArg(1, uint64(3)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeDo(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	request := common.NewRateLimitRequestWithNegativeHits(
+		"domain",
+		[][][2]string{
+			{{"over", "val"}},
+			{{"trip", "val"}},
+			{{"neg", "val"}},
+			{{"zero", "val"}},
+			{{"negzero", "val"}},
+		},
+		[]uint64{3, 4, 2, 0, 0},
+		[]bool{false, false, true, false, true},
+	)
+	request.QuotaMode = pb.QuotaMode_CONSUME
+	limits := []*config.RateLimit{
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("over_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("trip_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("neg_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("zero_val"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("negzero_val"), false, false, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	assert.Equal(uint32(0), result[0].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[1].Code)
+	assert.Equal(uint32(0), result[1].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
+	assert.Equal(uint32(0), result[2].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[3].Code)
+	assert.Equal(uint32(6), result[3].LimitRemaining)
+	assert.Equal(pb.RateLimitResponse_OK, result[4].Code)
+	assert.Equal(uint32(7), result[4].LimitRemaining)
+
+	_, err := localCache.Get([]byte("domain_trip_val_1234"))
+	assert.NoError(err)
+	assert.Equal(uint64(3), limits[0].Stats.TotalHits.Value())
+	assert.Equal(uint64(3), limits[0].Stats.OverLimit.Value())
+	assert.Equal(uint64(4), limits[1].Stats.TotalHits.Value())
+	assert.Equal(uint64(2), limits[1].Stats.OverLimit.Value())
+	assert.Equal(uint64(2), limits[2].Stats.TotalNegativeHits.Value())
+
+	// Explicit CHECK_AND_CONSUME matches DEFAULT behavior (honors localCache).
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).MaxTimes(3)
+	cacRequest := common.NewRateLimitRequest("domain", [][][2]string{{{"trip", "val"}}}, 1)
+	cacRequest.QuotaMode = pb.QuotaMode_CHECK_AND_CONSUME
+	cacLimit := config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("trip_cac"), false, false, false, "", nil, false)
+	cacResult := cache.DoLimit(context.Background(), cacRequest, []*config.RateLimit{cacLimit})
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, cacResult[0].Code)
+	assert.Equal(uint32(0), cacResult[0].LimitRemaining)
+	assert.Equal(uint64(1), cacLimit.Stats.OverLimitWithLocalCache.Value())
+}
+
+func TestRedisQuotaModeWithMiniredis(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	redisSrv := mustNewRedisServer()
+	defer redisSrv.Close()
+
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	client := redis.NewClientImpl(context.Background(), statsStore, false, "", "tcp", "single", redisSrv.Addr(), 1, 0, 0, nil, false, nil, 5*time.Second, "", "", time.Second, 5*time.Second, 100*time.Millisecond, false)
+	defer client.Close()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	timeSource.EXPECT().UnixNow().Return(int64(1200)).AnyTimes()
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, false, false, time.Thursday, 0)
+	limits := []*config.RateLimit{
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("tokens"), false, false, false, "", nil, false),
+	}
+	const key = "domain_tokens_user1_1200"
+
+	// CHECK on a missing key succeeds with full unconsumed budget and creates no key.
+	checkReq := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", [][][2]string{{{"tokens", "user1"}}}, []uint64{4})
+	checkReq.QuotaMode = pb.QuotaMode_CHECK
+	res := cache.DoLimit(context.Background(), checkReq, limits)
+	assert.Equal(pb.RateLimitResponse_OK, res[0].Code)
+	assert.Equal(uint32(10), res[0].LimitRemaining)
+	assert.False(redisSrv.Exists(key))
+
+	// Zero-hit CONSUME on a missing key also creates no key.
+	zeroConsumeReq := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", [][][2]string{{{"tokens", "user1"}}}, []uint64{0})
+	zeroConsumeReq.QuotaMode = pb.QuotaMode_CONSUME
+	res = cache.DoLimit(context.Background(), zeroConsumeReq, limits)
+	assert.Equal(pb.RateLimitResponse_OK, res[0].Code)
+	assert.Equal(uint32(10), res[0].LimitRemaining)
+	assert.False(redisSrv.Exists(key))
+
+	// CONSUME deducts 7 tokens, leaving 3 remaining.
+	consumeReq := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", [][][2]string{{{"tokens", "user1"}}}, []uint64{7})
+	consumeReq.QuotaMode = pb.QuotaMode_CONSUME
+	res = cache.DoLimit(context.Background(), consumeReq, limits)
+	assert.Equal(pb.RateLimitResponse_OK, res[0].Code)
+	assert.Equal(uint32(3), res[0].LimitRemaining)
+	val, err := redisSrv.Get(key)
+	assert.NoError(err)
+	assert.Equal("7", val)
+
+	// CHECK for 4 tokens fails with OVER_LIMIT while still reporting 3 unconsumed and leaving Redis at 7.
+	res = cache.DoLimit(context.Background(), checkReq, limits)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, res[0].Code)
+	assert.Equal(uint32(3), res[0].LimitRemaining)
+	val, err = redisSrv.Get(key)
+	assert.NoError(err)
+	assert.Equal("7", val)
+
+	// Unconditional CONSUME for 6 more tokens pushes the counter to 13 even though it exceeds 10.
+	overConsumeReq := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", [][][2]string{{{"tokens", "user1"}}}, []uint64{6})
+	overConsumeReq.QuotaMode = pb.QuotaMode_CONSUME
+	res = cache.DoLimit(context.Background(), overConsumeReq, limits)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, res[0].Code)
+	assert.Equal(uint32(0), res[0].LimitRemaining)
+	val, err = redisSrv.Get(key)
+	assert.NoError(err)
+	assert.Equal("13", val)
+}
+
+// A refund that brings the counter back under the limit must clear the over-limit
+// entry in the local cache. Otherwise CHECK keeps reporting OVER_LIMIT with no
+// remaining budget until the window ends.
+func TestRedisQuotaModeRefundEvictsLocalCache(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	redisSrv := mustNewRedisServer()
+	defer redisSrv.Close()
+
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	client := redis.NewClientImpl(context.Background(), statsStore, false, "", "tcp", "single", redisSrv.Addr(), 1, 0, 0, nil, false, nil, 5*time.Second, "", "", time.Second, 5*time.Second, 100*time.Millisecond, false)
+	defer client.Close()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	timeSource.EXPECT().UnixNow().Return(int64(1200)).AnyTimes()
+	localCache := freecache.NewCache(1024 * 1024)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, localCache, 0.8, "", sm, false, false, time.Thursday, 0)
+	limits := []*config.RateLimit{
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("tokens"), false, false, false, "", nil, false),
+	}
+
+	doLimit := func(user string, mode pb.QuotaMode, hits uint64, negative bool) *pb.RateLimitResponse_DescriptorStatus {
+		request := common.NewRateLimitRequestWithNegativeHits("domain", [][][2]string{{{"tokens", user}}}, []uint64{hits}, []bool{negative})
+		request.QuotaMode = mode
+		return cache.DoLimit(context.Background(), request, limits)[0]
+	}
+	isCached := func(key string) bool {
+		_, err := localCache.Get([]byte(key))
+		return err == nil
+	}
+	counter := func(key string) string {
+		val, err := redisSrv.Get(key)
+		assert.NoError(err)
+		return val
+	}
+	const key = "domain_tokens_user1_1200"
+
+	// CONSUME overshoots the limit and marks the key in the local cache.
+	res := doLimit("user1", pb.QuotaMode_CONSUME, 13, false)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, res.Code)
+	assert.Equal(uint32(0), res.LimitRemaining)
+	assert.Equal("13", counter(key))
+	assert.True(isCached(key))
+
+	// A refund that leaves the counter above the limit keeps the entry.
+	res = doLimit("user1", pb.QuotaMode_CONSUME, 2, true)
+	assert.Equal(pb.RateLimitResponse_OK, res.Code)
+	assert.Equal(uint32(0), res.LimitRemaining)
+	assert.Equal("11", counter(key))
+	assert.True(isCached(key))
+
+	res = doLimit("user1", pb.QuotaMode_CHECK, 1, false)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, res.Code)
+	assert.Equal(uint32(0), res.LimitRemaining)
+
+	// A refund that brings the counter under the limit evicts the entry.
+	res = doLimit("user1", pb.QuotaMode_CONSUME, 3, true)
+	assert.Equal(pb.RateLimitResponse_OK, res.Code)
+	assert.Equal(uint32(2), res.LimitRemaining)
+	assert.Equal("8", counter(key))
+	assert.False(isCached(key))
+
+	// CHECK and a zero-hit CONSUME now agree on the restored budget.
+	res = doLimit("user1", pb.QuotaMode_CHECK, 1, false)
+	assert.Equal(pb.RateLimitResponse_OK, res.Code)
+	assert.Equal(uint32(2), res.LimitRemaining)
+
+	res = doLimit("user1", pb.QuotaMode_CHECK, 0, false)
+	assert.Equal(pb.RateLimitResponse_OK, res.Code)
+	assert.Equal(uint32(2), res.LimitRemaining)
+
+	res = doLimit("user1", pb.QuotaMode_CONSUME, 0, false)
+	assert.Equal(pb.RateLimitResponse_OK, res.Code)
+	assert.Equal(uint32(2), res.LimitRemaining)
+
+	res = doLimit("user1", pb.QuotaMode_DEFAULT, 1, false)
+	assert.Equal(pb.RateLimitResponse_OK, res.Code)
+	assert.Equal(uint32(1), res.LimitRemaining)
+	assert.Equal("9", counter(key))
+
+	// A zero-hit CONSUME on a counter that is already over the limit reads the
+	// counter, reports OVER_LIMIT and marks the key in the local cache.
+	const overKey = "domain_tokens_user2_1200"
+	assert.NoError(redisSrv.Set(overKey, "13"))
+	res = doLimit("user2", pb.QuotaMode_CONSUME, 0, false)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, res.Code)
+	assert.Equal(uint32(0), res.LimitRemaining)
+	assert.Equal("13", counter(overKey))
+	assert.True(isCached(overKey))
+}
+
+func TestRedisQuotaModeCheckEdgeCases(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	localCache := freecache.NewCache(1024 * 1024)
+	// The jitter source is nil: CHECK sets no TTL, so it must not draw jitter.
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, nil, 10, localCache, 0.8, "", sm, false, false, time.Thursday, 0)
+
+	assert.NoError(localCache.Set([]byte("domain_shadow_val_1200"), []byte{}, 60))
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).AnyTimes()
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_key_value_1200").SetArg(1, uint64(3)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeDo(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	request := common.NewRateLimitRequestWithPerDescriptorHitsAddend(
+		"domain",
+		[][][2]string{
+			{{"unmatched", "val"}},
+			{{"shadow", "val"}},
+			{{"key", "value"}},
+		},
+		[]uint64{1, 1, 2},
+	)
+	request.QuotaMode = pb.QuotaMode_CHECK
+	limits := []*config.RateLimit{
+		nil,
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("shadow_val"), false, true, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("key_value"), false, false, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+
+	// A descriptor without a limit is OK and carries no limit.
+	assert.Equal(pb.RateLimitResponse_OK, result[0].Code)
+	assert.Nil(result[0].CurrentLimit)
+	// Shadow mode rewrites the local cache hit to OK without counting it.
+	assert.Equal(pb.RateLimitResponse_OK, result[1].Code)
+	assert.Equal(uint32(0), result[1].LimitRemaining)
+	assert.Equal(uint64(0), limits[1].Stats.ShadowMode.Value())
+	assert.Equal(uint64(0), limits[1].Stats.OverLimitWithLocalCache.Value())
+	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
+	assert.Equal(uint32(7), result[2].LimitRemaining)
+}

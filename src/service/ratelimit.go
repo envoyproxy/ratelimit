@@ -215,6 +215,14 @@ func (this *service) shouldRateLimitWorker(
 ) *pb.RateLimitResponse {
 	checkServiceErr(request.Domain != "", "rate limit domain must not be empty")
 	checkServiceErr(len(request.Descriptors) != 0, "rate limit descriptor list must not be empty")
+	if _, validQuotaMode := pb.QuotaMode_name[int32(request.QuotaMode)]; !validQuotaMode {
+		checkServiceErr(false, fmt.Sprintf("unsupported quota mode: %d", request.QuotaMode))
+	}
+	if request.QuotaMode == pb.QuotaMode_CHECK {
+		for _, descriptor := range request.Descriptors {
+			checkServiceErr(!descriptor.GetIsNegativeHits(), "is_negative_hits is not supported in CHECK quota mode")
+		}
+	}
 
 	snappedConfig, globalShadowMode, globalQuotaMode := this.GetCurrentConfig()
 	limitsToCheck, isUnlimited := this.constructLimitsToCheck(request, ctx, snappedConfig)
@@ -230,8 +238,11 @@ func (this *service) shouldRateLimitWorker(
 	response.Statuses = make([]*pb.RateLimitResponse_DescriptorStatus, len(request.Descriptors))
 
 	// Keep track of the descriptor which is closest to hit the ratelimit
-	minLimitRemaining := MaxUint32
 	var minimumDescriptor *pb.RateLimitResponse_DescriptorStatus = nil
+	// minimumRejects is true once minimumDescriptor is a non-quota descriptor that
+	// is over its limit. Such a descriptor decides the response, so only another
+	// one of the same kind may replace it.
+	minimumRejects := false
 
 	// Track quota mode violations for metadata
 	var passedDescriptors []int
@@ -257,9 +268,9 @@ func (this *service) shouldRateLimitWorker(
 		// Keep track of the descriptor closest to hit the ratelimit
 		if (this.customHeadersEnabled || this.requestHeadersEnabled) &&
 			descriptorStatus.CurrentLimit != nil &&
-			descriptorStatus.LimitRemaining < minLimitRemaining {
+			!minimumRejects &&
+			isCloserToLimit(descriptorStatus, minimumDescriptor) {
 			minimumDescriptor = descriptorStatus
-			minLimitRemaining = descriptorStatus.LimitRemaining
 		}
 
 		if isUnlimited[i] {
@@ -296,8 +307,13 @@ func (this *service) shouldRateLimitWorker(
 			}
 		} else if over {
 			failedRateLimitDescriptors += 1
-			minimumDescriptor = descriptorStatus
-			minLimitRemaining = 0
+			// Among several rejecting descriptors, report the one with the least
+			// remaining budget. On a tie the later descriptor wins.
+			if descriptorStatus.CurrentLimit != nil &&
+				(!minimumRejects || descriptorStatus.LimitRemaining <= minimumDescriptor.LimitRemaining) {
+				minimumDescriptor = descriptorStatus
+				minimumRejects = true
+			}
 		}
 	}
 
@@ -342,7 +358,9 @@ func (this *service) shouldRateLimitWorker(
 	// If there is a global shadow_mode, it should always return OK
 	if finalCode == pb.RateLimitResponse_OVER_LIMIT && globalShadowMode {
 		finalCode = pb.RateLimitResponse_OK
-		this.stats.GlobalShadowMode.Inc()
+		if request.QuotaMode != pb.QuotaMode_CHECK {
+			this.stats.GlobalShadowMode.Inc()
+		}
 	}
 
 	// If response dynamic data enabled, set dynamic data on response.
@@ -365,6 +383,7 @@ func (this *service) shouldRateLimitWorker(
 	}
 
 	response.OverallCode = finalCode
+	response.QuotaMode = request.QuotaMode
 	return response
 }
 
@@ -383,7 +402,7 @@ func (this *service) perUnitHeaders(
 		if !found {
 			units = append(units, unit)
 		}
-		if !found || status.LimitRemaining < closest.LimitRemaining {
+		if isCloserToLimit(status, closest) {
 			closestByUnit[unit] = status
 		}
 	}
@@ -405,6 +424,23 @@ func (this *service) perUnitHeaders(
 	}
 
 	return headers
+}
+
+// isCloserToLimit reports whether candidate should replace current as the
+// descriptor that the rate limit headers describe. An OVER_LIMIT descriptor wins
+// over an OK one, because a CHECK request can be over the limit while it still
+// reports a positive LimitRemaining. Otherwise the lower LimitRemaining wins.
+// A nil current is always replaced.
+func isCloserToLimit(candidate, current *pb.RateLimitResponse_DescriptorStatus) bool {
+	if current == nil {
+		return true
+	}
+	candidateOver := candidate.Code == pb.RateLimitResponse_OVER_LIMIT
+	currentOver := current.Code == pb.RateLimitResponse_OVER_LIMIT
+	if candidateOver != currentOver {
+		return candidateOver
+	}
+	return candidate.LimitRemaining < current.LimitRemaining
 }
 
 func unitToHeaderSuffix(unit pb.RateLimitResponse_RateLimit_Unit) string {
