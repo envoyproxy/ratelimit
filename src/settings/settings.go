@@ -140,6 +140,8 @@ type Settings struct {
 	// January through December. Only used when UseCalendarYearRateLimit is true. An
 	// unrecognised value fails at startup.
 	YearRateLimitStartMonth string `envconfig:"YEAR_RATE_LIMIT_START_MONTH" default:"January"`
+	// RateLimitAlgorithm applies to limits without `algorithm`: fixed_window or sliding_window.
+	RateLimitAlgorithm string `envconfig:"RATE_LIMIT_ALGORITHM" default:"fixed_window"`
 
 	// Settings for optional returning of custom headers
 	RateLimitResponseHeadersEnabled bool `envconfig:"LIMIT_RESPONSE_HEADERS_ENABLED" default:"false"`
@@ -357,6 +359,9 @@ func NewSettings() Settings {
 	}
 	if _, err := utils.ParseMonth(s.YearRateLimitStartMonth); err != nil {
 		panic(fmt.Errorf("assigning YEAR_RATE_LIMIT_START_MONTH: %w", err))
+	}
+	if s.RateLimitAlgorithm != "fixed_window" && s.RateLimitAlgorithm != "sliding_window" {
+		panic(fmt.Errorf("assigning RATE_LIMIT_ALGORITHM: invalid algorithm %q: expected fixed_window or sliding_window", s.RateLimitAlgorithm))
 	}
 	// When we require TLS to connect to Redis, we check if we need to connect using the provided key-pair.
 	RedisTlsConfig(s.RedisTls || s.RedisPerSecondTls)(&s)

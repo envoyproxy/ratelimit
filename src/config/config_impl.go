@@ -23,6 +23,7 @@ type YamlRateLimit struct {
 	RequestsPerUnit uint32 `yaml:"requests_per_unit"`
 	Unit            string
 	Unlimited       bool `yaml:"unlimited"`
+	Algorithm       string
 	Name            string
 	Replaces        []yamlReplaces
 }
@@ -81,6 +82,7 @@ var validKeys = map[string]bool{
 	"unit":              true,
 	"requests_per_unit": true,
 	"unlimited":         true,
+	"algorithm":         true,
 	"shadow_mode":       true,
 	"quota_mode":        true,
 	"name":              true,
@@ -281,6 +283,16 @@ func (this *rateLimitDescriptor) loadDescriptors(config RateLimitConfigToLoad, p
 					fmt.Sprintf("invalid rate limit unit '%s'", descriptorConfig.RateLimit.Unit)))
 			}
 
+			algorithm, err := ParseAlgorithm(descriptorConfig.RateLimit.Algorithm)
+			if err != nil {
+				panic(newRateLimitConfigError(config.Name, err.Error()))
+			}
+			if algorithm == AlgorithmSlidingWindow && value == int32(pb.RateLimitResponse_RateLimit_SECOND) {
+				panic(newRateLimitConfigError(
+					config.Name,
+					"sliding_window is not supported for rate limit unit 'second'"))
+			}
+
 			replaces := make([]string, len(descriptorConfig.RateLimit.Replaces))
 			for i, e := range descriptorConfig.RateLimit.Replaces {
 				replaces[i] = e.Name
@@ -291,9 +303,10 @@ func (this *rateLimitDescriptor) loadDescriptors(config RateLimitConfigToLoad, p
 				statsManager.NewStats(newParentKey), unlimited, descriptorConfig.ShadowMode, descriptorConfig.QuotaMode,
 				descriptorConfig.RateLimit.Name, replaces, descriptorConfig.DetailedMetric,
 			)
+			rateLimit.Algorithm = algorithm
 			rateLimitDebugString = fmt.Sprintf(
-				" ratelimit={requests_per_unit=%d, unit=%s, unlimited=%t, shadow_mode=%t, quota_mode=%t}", rateLimit.Limit.RequestsPerUnit,
-				rateLimit.Limit.Unit.String(), rateLimit.Unlimited, rateLimit.ShadowMode, rateLimit.QuotaMode)
+				" ratelimit={requests_per_unit=%d, unit=%s, unlimited=%t, shadow_mode=%t, quota_mode=%t, algorithm=%s}", rateLimit.Limit.RequestsPerUnit,
+				rateLimit.Limit.Unit.String(), rateLimit.Unlimited, rateLimit.ShadowMode, rateLimit.QuotaMode, rateLimit.Algorithm)
 
 			for _, replaces := range descriptorConfig.RateLimit.Replaces {
 				if replaces.Name == "" {
@@ -585,6 +598,7 @@ func (this *rateLimitConfigImpl) GetLimit(
 					Name:           originalLimit.Name,
 					Replaces:       originalLimit.Replaces,
 					DetailedMetric: originalLimit.DetailedMetric,
+					Algorithm:      originalLimit.Algorithm,
 					// Initialize ShareThresholdKeyPattern with correct length, empty strings for entries without share_threshold
 					ShareThresholdKeyPattern: nil,
 					Metadata:                 nextDescriptor.metadata,
@@ -612,8 +626,10 @@ func (this *rateLimitConfigImpl) GetLimit(
 			if rateLimit != nil && rateLimit.DetailedMetric {
 				// Preserve ShareThresholdKeyPattern when recreating rate limit
 				originalShareThresholdKeyPattern := rateLimit.ShareThresholdKeyPattern
+				originalAlgorithm := rateLimit.Algorithm
 				rateLimit = NewRateLimit(rateLimit.Limit.RequestsPerUnit, rateLimit.Limit.Unit, this.statsManager.NewStats(rateLimit.FullKey), rateLimit.Unlimited, rateLimit.ShadowMode, rateLimit.QuotaMode, rateLimit.Name, rateLimit.Replaces, rateLimit.DetailedMetric)
 				rateLimit.ShareThresholdKeyPattern = originalShareThresholdKeyPattern
+				rateLimit.Algorithm = originalAlgorithm
 			}
 
 			break
@@ -628,12 +644,14 @@ func (this *rateLimitConfigImpl) GetLimit(
 	// passedBackends filtering. shadow_mode stays disabled for overrides.
 	if descriptor.GetLimit() != nil {
 		quotaMode := false
+		algorithm := AlgorithmDefault
 		if rateLimit != nil {
 			quotaMode = rateLimit.QuotaMode
+			algorithm = rateLimit.Algorithm
 		}
 		rateLimitKey := this.descriptorKey(domain, descriptor)
 		rateLimitOverrideUnit := pb.RateLimitResponse_RateLimit_Unit(descriptor.GetLimit().GetUnit())
-		return NewRateLimit(
+		overrideLimit := NewRateLimit(
 			descriptor.GetLimit().GetRequestsPerUnit(),
 			rateLimitOverrideUnit,
 			this.statsManager.NewStats(rateLimitKey),
@@ -644,6 +662,8 @@ func (this *rateLimitConfigImpl) GetLimit(
 			[]string{},
 			false,
 		)
+		overrideLimit.Algorithm = algorithm
+		return overrideLimit
 	}
 
 	// Replace metric with detailed metric, if leaf descriptor is detailed.
@@ -687,8 +707,10 @@ func (this *rateLimitConfigImpl) GetLimit(
 		if enhancedKey != rateLimit.FullKey {
 			// Recreate to ensure a clean stats struct, then set to enhanced stats
 			originalShareThresholdKeyPattern := rateLimit.ShareThresholdKeyPattern
+			originalAlgorithm := rateLimit.Algorithm
 			rateLimit = NewRateLimit(rateLimit.Limit.RequestsPerUnit, rateLimit.Limit.Unit, this.statsManager.NewStats(enhancedKey), rateLimit.Unlimited, rateLimit.ShadowMode, rateLimit.QuotaMode, rateLimit.Name, rateLimit.Replaces, rateLimit.DetailedMetric)
 			rateLimit.ShareThresholdKeyPattern = originalShareThresholdKeyPattern
+			rateLimit.Algorithm = originalAlgorithm
 		}
 	}
 

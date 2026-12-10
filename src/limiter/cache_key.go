@@ -25,6 +25,8 @@ type CacheKeyGenerator struct {
 	// yearStart is the month on which YEAR-unit windows begin (the 1st, UTC).
 	// Zero keeps the legacy fixed 365-day epoch-division behaviour.
 	yearStart time.Month
+	// defaultAlgorithm applies to limits that do not configure one.
+	defaultAlgorithm config.Algorithm
 	// bytes.Buffer pool used to efficiently generate cache keys.
 	bufferPool sync.Pool
 }
@@ -47,6 +49,8 @@ type CacheKey struct {
 	Key string
 	// True if the key corresponds to a limit with a SECOND unit. False otherwise.
 	PerSecond bool
+	// Nil unless the limit uses the sliding window algorithm.
+	Sliding *SlidingWindow
 }
 
 func isPerSecondLimit(unit pb.RateLimitResponse_RateLimit_Unit) bool {
@@ -92,27 +96,65 @@ func (this *CacheKeyGenerator) GenerateCacheKey(
 		b.WriteByte('_')
 	}
 
-	var bucketStart int64
-	if this.useCalendarMonth && limit.Limit.Unit == pb.RateLimitResponse_RateLimit_MONTH {
-		// Calendar months vary in length, so bucket by the start of the
-		// current UTC calendar month rather than a fixed-size divider.
-		bucketStart = utils.MonthStartUnix(now)
-	} else if limit.Limit.Unit == pb.RateLimitResponse_RateLimit_WEEK {
-		// Anchor the weekly window to the configured start-of-week in UTC.
-		// Defaults to Thursday, matching the legacy epoch-division behaviour.
-		bucketStart = utils.WeekStartUnix(now, this.weekStart)
-	} else if this.yearStart != 0 && limit.Limit.Unit == pb.RateLimitResponse_RateLimit_YEAR {
-		// Calendar (or fiscal) years vary in length, so bucket by the start of
-		// the current year beginning on the 1st of yearStart (UTC).
-		bucketStart = utils.YearStartUnix(now, this.yearStart)
-	} else {
-		divider := utils.UnitToDivider(limit.Limit.Unit)
-		bucketStart = (now / divider) * divider
-	}
+	prefixLen := b.Len()
+	bucketStart := this.bucketStart(limit.Limit.Unit, now)
 	b.WriteString(strconv.FormatInt(bucketStart, 10))
 
-	return CacheKey{
+	cacheKey := CacheKey{
 		Key:       b.String(),
 		PerSecond: isPerSecondLimit(limit.Limit.Unit),
 	}
+	if this.usesSlidingWindow(limit) {
+		bucketEnd := this.bucketEnd(limit.Limit.Unit, bucketStart)
+		b.Truncate(prefixLen)
+		b.WriteString(strconv.FormatInt(this.bucketStart(limit.Limit.Unit, bucketStart-1), 10))
+		cacheKey.Sliding = &SlidingWindow{
+			Limit:             uint64(limit.Limit.RequestsPerUnit),
+			PreviousKey:       b.String(),
+			Elapsed:           now - bucketStart,
+			Length:            bucketEnd - bucketStart,
+			ExpirationSeconds: this.bucketEnd(limit.Limit.Unit, bucketEnd) - now,
+		}
+	}
+	return cacheKey
+}
+
+// SECOND limits never slide: the time source has second resolution.
+func (this *CacheKeyGenerator) usesSlidingWindow(limit *config.RateLimit) bool {
+	if isPerSecondLimit(limit.Limit.Unit) {
+		return false
+	}
+	if limit.Algorithm == config.AlgorithmDefault {
+		return this.defaultAlgorithm == config.AlgorithmSlidingWindow
+	}
+	return limit.Algorithm == config.AlgorithmSlidingWindow
+}
+
+// bucketStart returns the start of the window containing now.
+func (this *CacheKeyGenerator) bucketStart(unit pb.RateLimitResponse_RateLimit_Unit, now int64) int64 {
+	if this.useCalendarMonth && unit == pb.RateLimitResponse_RateLimit_MONTH {
+		// Calendar months vary in length, so bucket by the start of the
+		// current UTC calendar month rather than a fixed-size divider.
+		return utils.MonthStartUnix(now)
+	} else if unit == pb.RateLimitResponse_RateLimit_WEEK {
+		// Anchor the weekly window to the configured start-of-week in UTC.
+		// Defaults to Thursday, matching the legacy epoch-division behaviour.
+		return utils.WeekStartUnix(now, this.weekStart)
+	} else if this.yearStart != 0 && unit == pb.RateLimitResponse_RateLimit_YEAR {
+		// Calendar (or fiscal) years vary in length, so bucket by the start of
+		// the current year beginning on the 1st of yearStart (UTC).
+		return utils.YearStartUnix(now, this.yearStart)
+	}
+	divider := utils.UnitToDivider(unit)
+	return (now / divider) * divider
+}
+
+// bucketEnd returns the end of the window starting at bucketStart.
+func (this *CacheKeyGenerator) bucketEnd(unit pb.RateLimitResponse_RateLimit_Unit, bucketStart int64) int64 {
+	if this.useCalendarMonth && unit == pb.RateLimitResponse_RateLimit_MONTH {
+		return bucketStart + utils.MonthExpirationSeconds(bucketStart)
+	} else if this.yearStart != 0 && unit == pb.RateLimitResponse_RateLimit_YEAR {
+		return bucketStart + utils.YearExpirationSeconds(bucketStart, this.yearStart)
+	}
+	return bucketStart + utils.UnitToDivider(unit)
 }
