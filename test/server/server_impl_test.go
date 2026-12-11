@@ -116,4 +116,29 @@ func TestJsonHandler(t *testing.T) {
 		OverallCode: pb.RateLimitResponse_OVER_LIMIT,
 	}, nil)
 	assertHttpResponse(t, handler, `{"domain": "foo"}`, 429, "application/json", `{"overallCode":"OVER_LIMIT"}`)
+
+	// request with quotaMode mirrors quotaMode on response
+	checkMatcher := mock.MatchedBy(func(req *pb.RateLimitRequest) bool {
+		return proto.Equal(req, &pb.RateLimitRequest{
+			Domain:    "foo",
+			QuotaMode: pb.QuotaMode_CHECK,
+		})
+	})
+	rls.EXPECT().ShouldRateLimit(context.Background(), checkMatcher).Return(&pb.RateLimitResponse{
+		OverallCode: pb.RateLimitResponse_OK,
+		QuotaMode:   pb.QuotaMode_CHECK,
+	}, nil)
+	checkReq := httptest.NewRequest("METHOD_NOT_CHECKED", "/path_not_checked", strings.NewReader(`{"domain": "foo", "quotaMode": "CHECK"}`))
+	checkRecorder := httptest.NewRecorder()
+	handler(checkRecorder, checkReq)
+	checkResp := checkRecorder.Result()
+	checkBody, _ := io.ReadAll(checkResp.Body)
+	assert.Equal(t, "application/json", checkResp.Header.Get("Content-Type"))
+	assert.Equal(t, http.StatusOK, checkResp.StatusCode)
+	// protojson.Marshal intentionally varies whitespace after separators across calls.
+	assert.JSONEq(t, `{"overallCode":"OK","quotaMode":"CHECK"}`, string(checkBody))
+
+	// rejected quotaMode request maps to HTTP 400
+	rls.EXPECT().ShouldRateLimit(context.Background(), checkMatcher).Return(nil, fmt.Errorf("is_negative_hits is not supported in CHECK quota mode"))
+	assertHttpResponse(t, handler, `{"domain": "foo", "quotaMode": "CHECK"}`, 400, "text/plain; charset=utf-8", "Bad Request\n")
 }
