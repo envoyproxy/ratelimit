@@ -1745,6 +1745,12 @@ The following environment variables control the TLS feature:
 
 Ratelimit uses [goruntime](https://github.com/lyft/goruntime) to watch the TLS certificate and key and will hot reload them on changes.
 
+`COMPLIANCE_POLICY` limits the gRPC server and the connection to the xDS config server (`CONFIG_GRPC_XDS_SERVER_USE_TLS`) to one TLS mode. Unset by default; an unknown value fails at startup.
+
+1. `pqc` - TLS 1.3 with the post-quantum key exchanges X25519MLKEM768 and MLKEM1024
+1. `cnsa-1.0` - TLS 1.2 or later, MLKEM1024 or P-384 key exchange, and AES-256-GCM cipher suites on TLS 1.2
+1. `cnsa-2.0` - TLS 1.3 with MLKEM1024 key exchange only
+
 # mTLS
 
 Ratelimit supports mTLS when Envoy sends requests to the service.

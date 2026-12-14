@@ -330,6 +330,10 @@ type Settings struct {
 
 	ResponseDynamicMetadata bool `envconfig:"RESPONSE_DYNAMIC_METADATA" default:"false"`
 
+	// CompliancePolicy is an install-wide TLS mode (pqc, cnsa-1.0 or cnsa-2.0) applied to the
+	// gRPC server and to the connection to the xDS config server.
+	CompliancePolicy string `envconfig:"COMPLIANCE_POLICY" default:""`
+
 	// Allow merging of multiple yaml files referencing the same domain
 	MergeDomainConfigurations bool `envconfig:"MERGE_DOMAIN_CONFIG" default:"false"`
 
@@ -361,8 +365,15 @@ func NewSettings() Settings {
 	// When we require TLS to connect to Redis, we check if we need to connect using the provided key-pair.
 	RedisTlsConfig(s.RedisTls || s.RedisPerSecondTls)(&s)
 	MemcacheTlsConfig(s.MemcacheTls)(&s)
+	policy, err := parseCompliancePolicy(s.CompliancePolicy)
+	if err != nil {
+		panic(err)
+	}
+	s.CompliancePolicy = policy
 	GrpcServerTlsConfig()(&s)
 	ConfigGrpcXdsServerTlsConfig()(&s)
+	applyCompliancePolicy(s.CompliancePolicy, s.GrpcServerTlsConfig)
+	applyCompliancePolicy(s.CompliancePolicy, s.ConfigGrpcXdsTlsConfig)
 	return s
 }
 
