@@ -2507,3 +2507,49 @@ func TestSanitizeDescriptorMetricDots(t *testing.T) {
 		asrt.Equal("domain.source_ip_10_0_0_1", rl.Stats.Key)
 	})
 }
+
+func TestAlgorithm(t *testing.T) {
+	assert := assert.New(t)
+	rlConfig := config.NewRateLimitConfigImpl(loadFile("sliding_window.yaml"),
+		mockstats.NewMockStatManager(stats.NewStore(stats.NewNullSink(), false)), false)
+	getLimit := func(descriptor *pb_struct.RateLimitDescriptor) *config.RateLimit {
+		return rlConfig.GetLimit(context.TODO(), "test-domain", descriptor)
+	}
+	entries := func(key string) []*pb_struct.RateLimitDescriptor_Entry {
+		return []*pb_struct.RateLimitDescriptor_Entry{{Key: key, Value: "value"}}
+	}
+
+	assert.Equal(config.AlgorithmSlidingWindow, getLimit(&pb_struct.RateLimitDescriptor{Entries: entries("key1")}).Algorithm)
+	assert.Equal(config.AlgorithmFixedWindow, getLimit(&pb_struct.RateLimitDescriptor{Entries: entries("key2")}).Algorithm)
+	// Without an algorithm, the limit defers to RATE_LIMIT_ALGORITHM.
+	assert.Equal(config.AlgorithmDefault, getLimit(&pb_struct.RateLimitDescriptor{Entries: entries("key3")}).Algorithm)
+
+	// The limits rebuilt for detailed_metric, value_to_metric and overrides keep the algorithm.
+	assert.Equal(config.AlgorithmSlidingWindow, getLimit(&pb_struct.RateLimitDescriptor{Entries: entries("key4")}).Algorithm)
+	assert.Equal(config.AlgorithmSlidingWindow, getLimit(&pb_struct.RateLimitDescriptor{Entries: entries("key5")}).Algorithm)
+	override := &pb_struct.RateLimitDescriptor_RateLimitOverride{RequestsPerUnit: 10, Unit: pb_type.RateLimitUnit_DAY}
+	assert.Equal(config.AlgorithmSlidingWindow, getLimit(&pb_struct.RateLimitDescriptor{Entries: entries("key1"), Limit: override}).Algorithm)
+	assert.Equal(config.AlgorithmDefault, getLimit(&pb_struct.RateLimitDescriptor{Entries: entries("key3"), Limit: override}).Algorithm)
+}
+
+func TestBadAlgorithm(t *testing.T) {
+	expectConfigPanic(
+		t,
+		func() {
+			config.NewRateLimitConfigImpl(
+				loadFile("bad_algorithm.yaml"),
+				mockstats.NewMockStatManager(stats.NewStore(stats.NewNullSink(), false)), false)
+		},
+		"bad_algorithm.yaml: invalid rate limit algorithm \"foo\": expected fixed_window or sliding_window")
+}
+
+func TestSlidingWindowWithSecondUnit(t *testing.T) {
+	expectConfigPanic(
+		t,
+		func() {
+			config.NewRateLimitConfigImpl(
+				loadFile("sliding_window_second.yaml"),
+				mockstats.NewMockStatManager(stats.NewStore(stats.NewNullSink(), false)), false)
+		},
+		"sliding_window_second.yaml: sliding_window is not supported for rate limit unit 'second'")
+}

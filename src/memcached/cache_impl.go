@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"math/rand"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -88,6 +89,9 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 		// Negative hits skip the over-limit check — they always proceed.
 		if hitsAddends[i].IsNegative {
 			keysToGet = append(keysToGet, cacheKey.Key)
+			if cacheKey.Sliding != nil {
+				keysToGet = append(keysToGet, cacheKey.Sliding.PreviousKey)
+			}
 			continue
 		}
 
@@ -100,6 +104,9 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 
 		logger.Debugf("looking up cache key: %s", cacheKey.Key)
 		keysToGet = append(keysToGet, cacheKey.Key)
+		if cacheKey.Sliding != nil {
+			keysToGet = append(keysToGet, cacheKey.Sliding.PreviousKey)
+		}
 	}
 
 	// Generate trace
@@ -125,17 +132,26 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 		}
 	}
 
-	for i, cacheKey := range cacheKeys {
+	counter := func(key string) uint64 {
+		rawMemcacheValue, ok := memcacheValues[key]
+		if !ok {
+			return 0
+		}
+		decoded, err := strconv.ParseInt(string(rawMemcacheValue.Value), 10, 32)
+		if err != nil {
+			logger.Errorf("Unexpected non-numeric value in memcached: %v", rawMemcacheValue)
+			return 0
+		}
+		return uint64(decoded)
+	}
 
-		rawMemcacheValue, ok := memcacheValues[cacheKey.Key]
-		var limitBeforeIncrease uint64
-		if ok {
-			decoded, err := strconv.ParseInt(string(rawMemcacheValue.Value), 10, 32)
-			if err != nil {
-				logger.Errorf("Unexpected non-numeric value in memcached: %v", rawMemcacheValue)
-			} else {
-				limitBeforeIncrease = uint64(decoded)
-			}
+	// A sliding window does not count rejected hits: they would count again in the next window.
+	skipIncrease := slices.Clone(isOverLimitWithLocalCache)
+
+	for i, cacheKey := range cacheKeys {
+		limitBeforeIncrease := counter(cacheKey.Key)
+		if cacheKey.Sliding != nil {
+			cacheKey.Sliding.PreviousHits = counter(cacheKey.Sliding.PreviousKey)
 		}
 
 		if hitsAddends[i].IsNegative {
@@ -147,19 +163,22 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 			// Negative hits (refunds) always return OK with the remaining capacity,
 			// even if the post-decrement counter is still above the limit.
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForNegativeHits(
-				cacheKey.Key, limits[i], limitAfterDecrease)
+				cacheKey.Key, limits[i], limitAfterDecrease+cacheKey.Sliding.Carried())
 		} else {
 			limitAfterIncrease := limitBeforeIncrease + hitsAddends[i].Value
 
-			limitInfo := limiter.NewRateLimitInfo(limits[i], limitBeforeIncrease, limitAfterIncrease, 0, 0)
+			limitInfo := limiter.NewRateLimitInfoForCacheKey(limits[i], cacheKey, limitBeforeIncrease, limitAfterIncrease)
 
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatus(cacheKey.Key,
 				limitInfo, isOverLimitWithLocalCache[i], hitsAddends[i].Value)
+			if cacheKey.Sliding != nil && this.baseRateLimiter.IsOverLimitThresholdReached(limitInfo) {
+				skipIncrease[i] = true
+			}
 		}
 	}
 
 	this.waitGroup.Add(1)
-	runAsync(func() { this.increaseAsync(cacheKeys, isOverLimitWithLocalCache, limits, hitsAddends) })
+	runAsync(func() { this.increaseAsync(cacheKeys, skipIncrease, limits, hitsAddends) })
 	if AutoFlushForIntegrationTests {
 		this.Flush()
 	}
@@ -183,12 +202,12 @@ func (this *rateLimitMemcacheImpl) memcacheExpiration(expirationSeconds int64) i
 	return int32(expirationSeconds)
 }
 
-func (this *rateLimitMemcacheImpl) increaseAsync(cacheKeys []limiter.CacheKey, isOverLimitWithLocalCache []bool,
+func (this *rateLimitMemcacheImpl) increaseAsync(cacheKeys []limiter.CacheKey, skipIncrease []bool,
 	limits []*config.RateLimit, hitsAddends []utils.HitsAddend,
 ) {
 	defer this.waitGroup.Done()
 	for i, cacheKey := range cacheKeys {
-		if cacheKey.Key == "" || isOverLimitWithLocalCache[i] {
+		if cacheKey.Key == "" || skipIncrease[i] {
 			continue
 		}
 
@@ -203,7 +222,7 @@ func (this *rateLimitMemcacheImpl) increaseAsync(cacheKeys []limiter.CacheKey, i
 
 		_, err := this.client.Increment(cacheKey.Key, hitsAddends[i].Value)
 		if err == memcache.ErrCacheMiss {
-			expirationSeconds := this.baseRateLimiter.ExpirationSeconds(limits[i].Limit.Unit)
+			expirationSeconds := this.baseRateLimiter.ExpirationSecondsForCacheKey(cacheKey, limits[i].Limit.Unit)
 			if this.expirationJitterMaxSeconds > 0 {
 				expirationSeconds += this.jitterRand.Int63n(this.expirationJitterMaxSeconds)
 			}
@@ -346,7 +365,7 @@ func runAsync(task func()) {
 
 func NewRateLimitCacheImpl(client Client, timeSource utils.TimeSource, jitterRand *rand.Rand,
 	expirationJitterMaxSeconds int64, localCache *freecache.Cache, statsManager stats.Manager, nearLimitRatio float32, cacheKeyPrefix string,
-	useCalendarMonth bool, weekStart time.Weekday, yearStart time.Month,
+	useCalendarMonth bool, weekStart time.Weekday, yearStart time.Month, opts ...limiter.Option,
 ) limiter.RateLimitCache {
 	return &rateLimitMemcacheImpl{
 		client:                     client,
@@ -355,7 +374,7 @@ func NewRateLimitCacheImpl(client Client, timeSource utils.TimeSource, jitterRan
 		expirationJitterMaxSeconds: expirationJitterMaxSeconds,
 		localCache:                 localCache,
 		nearLimitRatio:             nearLimitRatio,
-		baseRateLimiter:            limiter.NewBaseRateLimit(timeSource, jitterRand, expirationJitterMaxSeconds, localCache, nearLimitRatio, cacheKeyPrefix, statsManager, useCalendarMonth, weekStart, yearStart),
+		baseRateLimiter:            limiter.NewBaseRateLimit(timeSource, jitterRand, expirationJitterMaxSeconds, localCache, nearLimitRatio, cacheKeyPrefix, statsManager, useCalendarMonth, weekStart, yearStart, opts...),
 	}
 }
 
@@ -377,5 +396,6 @@ func NewRateLimitCacheImplFromSettings(s settings.Settings, timeSource utils.Tim
 		s.UseCalendarMonthRateLimit,
 		weekStart,
 		s.CalendarYearStartMonth(),
+		limiter.WithDefaultAlgorithm(config.Algorithm(s.RateLimitAlgorithm)),
 	)
 }

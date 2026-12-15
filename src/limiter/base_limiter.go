@@ -8,6 +8,7 @@ import (
 	"github.com/coocood/freecache"
 	pb "github.com/envoyproxy/go-control-plane/envoy/service/ratelimit/v3"
 	logger "github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/envoyproxy/ratelimit/src/assert"
 	"github.com/envoyproxy/ratelimit/src/config"
@@ -52,6 +53,19 @@ type LimitInfo struct {
 	limitAfterIncrease  uint64
 	nearLimitThreshold  uint64
 	overLimitThreshold  uint64
+	// Sliding window limits only: the window, and its own counter before the increase.
+	slidingWindow *SlidingWindow
+	windowHits    uint64
+}
+
+// Option customises a BaseRateLimiter.
+type Option func(*BaseRateLimiter)
+
+// WithDefaultAlgorithm sets the algorithm of limits that do not configure one.
+func WithDefaultAlgorithm(algorithm config.Algorithm) Option {
+	return func(this *BaseRateLimiter) {
+		this.cacheKeyGenerator.defaultAlgorithm = algorithm
+	}
 }
 
 func NewRateLimitInfo(limit *config.RateLimit, limitBeforeIncrease uint64, limitAfterIncrease uint64,
@@ -61,6 +75,21 @@ func NewRateLimitInfo(limit *config.RateLimit, limitBeforeIncrease uint64, limit
 		limit: limit, limitBeforeIncrease: limitBeforeIncrease, limitAfterIncrease: limitAfterIncrease,
 		nearLimitThreshold: nearLimitThreshold, overLimitThreshold: overLimitThreshold,
 	}
+}
+
+// NewRateLimitInfoForCacheKey is NewRateLimitInfo plus the hits a sliding window carries over.
+func NewRateLimitInfoForCacheKey(limit *config.RateLimit, cacheKey CacheKey, limitBeforeIncrease uint64,
+	limitAfterIncrease uint64,
+) *LimitInfo {
+	limitInfo := NewRateLimitInfo(limit, limitBeforeIncrease, limitAfterIncrease, 0, 0)
+	if cacheKey.Sliding != nil {
+		carried := cacheKey.Sliding.Carried()
+		limitInfo.limitBeforeIncrease += carried
+		limitInfo.limitAfterIncrease += carried
+		limitInfo.slidingWindow = cacheKey.Sliding
+		limitInfo.windowHits = limitBeforeIncrease
+	}
+	return limitInfo
 }
 
 // Generates cache keys for given rate limit request. Each cache key is represented by a concatenation of
@@ -91,6 +120,14 @@ func (this *BaseRateLimiter) GenerateCacheKeys(request *pb.RateLimitRequest,
 // time, until the given rate limit unit's window ends.
 func (this *BaseRateLimiter) ExpirationSeconds(unit pb.RateLimitResponse_RateLimit_Unit) int64 {
 	return utils.ExpirationSeconds(unit, this.timeSource, this.useCalendarMonth, this.yearStart)
+}
+
+// ExpirationSecondsForCacheKey is ExpirationSeconds, or one window longer for a sliding window.
+func (this *BaseRateLimiter) ExpirationSecondsForCacheKey(cacheKey CacheKey, unit pb.RateLimitResponse_RateLimit_Unit) int64 {
+	if cacheKey.Sliding != nil {
+		return cacheKey.Sliding.ExpirationSeconds
+	}
+	return this.ExpirationSeconds(unit)
 }
 
 // Returns `true` in case local cache is enabled and contains value for provided cache key, `false` otherwise.
@@ -127,6 +164,12 @@ func (this *BaseRateLimiter) GetResponseDescriptorStatus(key string, limitInfo *
 		limitInfo.limit.Stats.OverLimitWithLocalCache.Add(hitsAddend)
 		responseDescriptorStatus = this.generateResponseDescriptorStatus(pb.RateLimitResponse_OVER_LIMIT,
 			limitInfo.limit.Limit, 0)
+		if limitInfo.slidingWindow != nil && this.localCache != nil {
+			// The local cache entry expires when the sliding window has room again.
+			if ttl, err := this.localCache.TTL([]byte(key)); err == nil {
+				responseDescriptorStatus.DurationUntilReset = &durationpb.Duration{Seconds: int64(ttl)}
+			}
+		}
 	} else {
 		limitInfo.overLimitThreshold = uint64(limitInfo.limit.Limit.RequestsPerUnit)
 		// The nearLimitThreshold is the number of requests that can be made before hitting the nearLimitRatio.
@@ -140,6 +183,13 @@ func (this *BaseRateLimiter) GetResponseDescriptorStatus(key string, limitInfo *
 
 			this.checkOverLimitThreshold(limitInfo, hitsAddend)
 
+			// A sliding window has room again before the window ends.
+			var secondsUntilRoom int64
+			if limitInfo.slidingWindow != nil {
+				secondsUntilRoom = limitInfo.slidingWindow.SecondsUntilRoom(limitInfo.windowHits)
+				responseDescriptorStatus.DurationUntilReset = &durationpb.Duration{Seconds: secondsUntilRoom}
+			}
+
 			if this.localCache != nil {
 				// Set the TTL of the local_cache to be the entire duration.
 				// Since the cache_key gets changed once the time crosses over current time slot, the over-the-limit
@@ -148,7 +198,11 @@ func (this *BaseRateLimiter) GetResponseDescriptorStatus(key string, limitInfo *
 				// similar to mongo_1h, mongo_2h, etc. In the hour 1 (0h0m - 0h59m), the cache key is mongo_1h, we start
 				// to get ratelimited in the 50th minute, the ttl of local_cache will be set as 1 hour(0h50m-1h49m).
 				// In the time of 1h1m, since the cache key becomes different (mongo_2h), it won't get ratelimited.
-				err := this.localCache.Set([]byte(key), []byte{}, int(this.ExpirationSeconds(limitInfo.limit.Limit.Unit)))
+				ttl := secondsUntilRoom
+				if limitInfo.slidingWindow == nil {
+					ttl = this.ExpirationSeconds(limitInfo.limit.Limit.Unit)
+				}
+				err := this.localCache.Set([]byte(key), []byte{}, int(ttl))
 				if err != nil {
 					logger.Errorf("Failing to set local cache key: %s", key)
 				}
@@ -198,9 +252,9 @@ func (this *BaseRateLimiter) GetResponseDescriptorStatusForNegativeHits(key stri
 
 func NewBaseRateLimit(timeSource utils.TimeSource, jitterRand *rand.Rand, expirationJitterMaxSeconds int64,
 	localCache *freecache.Cache, nearLimitRatio float32, cacheKeyPrefix string, statsManager stats.Manager,
-	useCalendarMonth bool, weekStart time.Weekday, yearStart time.Month,
+	useCalendarMonth bool, weekStart time.Weekday, yearStart time.Month, opts ...Option,
 ) *BaseRateLimiter {
-	return &BaseRateLimiter{
+	this := &BaseRateLimiter{
 		timeSource:                 timeSource,
 		JitterRand:                 jitterRand,
 		ExpirationJitterMaxSeconds: expirationJitterMaxSeconds,
@@ -212,6 +266,10 @@ func NewBaseRateLimit(timeSource utils.TimeSource, jitterRand *rand.Rand, expira
 		weekStart:                  weekStart,
 		yearStart:                  yearStart,
 	}
+	for _, opt := range opts {
+		opt(this)
+	}
+	return this
 }
 
 func (this *BaseRateLimiter) checkOverLimitThreshold(limitInfo *LimitInfo, hitsAddend uint64) {

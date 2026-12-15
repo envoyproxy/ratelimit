@@ -1,0 +1,28 @@
+domain: test-domain
+descriptors:
+  - key: key1
+    rate_limit:
+      unit: minute
+      requests_per_unit: 5
+      algorithm: sliding_window
+  - key: key2
+    rate_limit:
+      unit: minute
+      requests_per_unit: 5
+      algorithm: fixed_window
+  - key: key3
+    rate_limit:
+      unit: minute
+      requests_per_unit: 5
+  - key: key4
+    detailed_metric: true
+    rate_limit:
+      unit: hour
+      requests_per_unit: 5
+      algorithm: sliding_window
+  - key: key5
+    value_to_metric: true
+    rate_limit:
+      unit: hour
+      requests_per_unit: 5
+      algorithm: sliding_window

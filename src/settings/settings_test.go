@@ -215,3 +215,15 @@ func TestYearRateLimitStartMonth_InvalidPanics(t *testing.T) {
 
 	assert.Panics(t, func() { NewSettings() })
 }
+
+func TestRateLimitAlgorithm(t *testing.T) {
+	assert.Equal(t, "fixed_window", NewSettings().RateLimitAlgorithm)
+
+	t.Setenv("RATE_LIMIT_ALGORITHM", "sliding_window")
+	assert.Equal(t, "sliding_window", NewSettings().RateLimitAlgorithm)
+
+	t.Setenv("RATE_LIMIT_ALGORITHM", "foo")
+	assert.PanicsWithError(t,
+		"assigning RATE_LIMIT_ALGORITHM: invalid algorithm \"foo\": expected fixed_window or sliding_window",
+		func() { NewSettings() })
+}

@@ -1,0 +1,7 @@
+domain: test-domain
+descriptors:
+  - key: key1
+    rate_limit:
+      unit: minute
+      requests_per_unit: 5
+      algorithm: foo

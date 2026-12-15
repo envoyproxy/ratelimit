@@ -8,6 +8,7 @@ import (
 
 	"github.com/coocood/freecache"
 
+	"github.com/envoyproxy/ratelimit/src/config"
 	"github.com/envoyproxy/ratelimit/src/limiter"
 	"github.com/envoyproxy/ratelimit/src/server"
 	"github.com/envoyproxy/ratelimit/src/settings"
@@ -75,6 +76,7 @@ func NewRateLimiterCacheImplFromSettings(ctx context.Context, s settings.Setting
 		s.UseCalendarMonthRateLimit,
 		weekStart,
 		s.CalendarYearStartMonth(),
+		limiter.WithDefaultAlgorithm(config.Algorithm(s.RateLimitAlgorithm)),
 	), closer
 }
 

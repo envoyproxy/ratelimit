@@ -108,6 +108,8 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	isOverLimitWithLocalCache := make([]bool, len(request.Descriptors))
 	results := make([]uint64, len(request.Descriptors))
 	currentCount := make([]uint64, len(request.Descriptors))
+	// Hits added per key, which a sliding window takes back if it rejects them.
+	increments := make([]uint64, len(request.Descriptors))
 	var pipeline, perSecondPipeline, pipelineToGet, perSecondPipelineToGet Pipeline
 
 	overlimitIndexes := make([]bool, len(request.Descriptors))
@@ -153,6 +155,9 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 					pipelineToGet = Pipeline{}
 				}
 				pipelineAppendtoGet(this.client, &pipelineToGet, cacheKey.Key, &currentCount[i])
+				if cacheKey.Sliding != nil {
+					pipelineAppendtoGet(this.client, &pipelineToGet, cacheKey.Sliding.PreviousKey, &cacheKey.Sliding.PreviousHits)
+				}
 			}
 		}
 
@@ -171,7 +176,7 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 			limitBeforeIncrease := currentCount[i]
 			limitAfterIncrease := limitBeforeIncrease + hitsAddends[i].Value
 
-			limitInfo := limiter.NewRateLimitInfo(limits[i], limitBeforeIncrease, limitAfterIncrease, 0, 0)
+			limitInfo := limiter.NewRateLimitInfoForCacheKey(limits[i], cacheKey, limitBeforeIncrease, limitAfterIncrease)
 
 			if this.baseRateLimiter.IsOverLimitThresholdReached(limitInfo) {
 				nearlimitIndexes[i] = true
@@ -188,7 +193,7 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 
 		logger.Debugf("looking up cache key: %s", cacheKey.Key)
 
-		expirationSeconds := this.baseRateLimiter.ExpirationSeconds(limits[i].Limit.Unit)
+		expirationSeconds := this.baseRateLimiter.ExpirationSecondsForCacheKey(cacheKey, limits[i].Limit.Unit)
 		if this.baseRateLimiter.ExpirationJitterMaxSeconds > 0 {
 			expirationSeconds += this.baseRateLimiter.JitterRand.Int63n(this.baseRateLimiter.ExpirationJitterMaxSeconds)
 		}
@@ -197,8 +202,12 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 		if hitsAddends[i].IsNegative {
 			pipelineAppendDecrement(client, p, cacheKey.Key, hitsAddends[i].Value, &results[i], expirationSeconds)
 		} else {
-			pipelineAppend(client, p, cacheKey.Key, this.getHitsAddendValue(hitsAddends[i].Value,
-				isCacheKeyOverlimit, isCacheKeyNearlimit, nearlimitIndexes[i]), &results[i], expirationSeconds)
+			increments[i] = this.getHitsAddendValue(hitsAddends[i].Value,
+				isCacheKeyOverlimit, isCacheKeyNearlimit, nearlimitIndexes[i])
+			pipelineAppend(client, p, cacheKey.Key, increments[i], &results[i], expirationSeconds)
+		}
+		if cacheKey.Sliding != nil {
+			pipelineAppendtoGet(client, p, cacheKey.Sliding.PreviousKey, &cacheKey.Sliding.PreviousHits)
 		}
 	}
 
@@ -222,21 +231,31 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	// Now fetch the pipeline.
 	responseDescriptorStatuses := make([]*pb.RateLimitResponse_DescriptorStatus,
 		len(request.Descriptors))
+	var rollbackPipeline Pipeline
 	for i, cacheKey := range cacheKeys {
 		if hitsAddends[i].IsNegative {
 			// Negative hits (refunds) always return OK with the remaining capacity,
 			// even if the post-decrement counter is still above the limit.
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForNegativeHits(
-				cacheKey.Key, limits[i], results[i])
+				cacheKey.Key, limits[i], results[i]+cacheKey.Sliding.Carried())
 		} else {
 			limitAfterIncrease := results[i]
 			limitBeforeIncrease := limitAfterIncrease - hitsAddends[i].Value
 
-			limitInfo := limiter.NewRateLimitInfo(limits[i], limitBeforeIncrease, limitAfterIncrease, 0, 0)
+			limitInfo := limiter.NewRateLimitInfoForCacheKey(limits[i], cacheKey, limitBeforeIncrease, limitAfterIncrease)
+
+			// Rejected hits would count again in the next window. Never per second: main client.
+			if cacheKey.Sliding != nil && increments[i] > 0 && this.baseRateLimiter.IsOverLimitThresholdReached(limitInfo) {
+				rollbackPipeline = this.client.PipeAppend(rollbackPipeline, nil, "DECRBY", cacheKey.Key, increments[i])
+			}
 
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatus(cacheKey.Key,
 				limitInfo, isOverLimitWithLocalCache[i], hitsAddends[i].Value)
 		}
+	}
+
+	if rollbackPipeline != nil {
+		checkError(this.client.PipeDo(ctx, rollbackPipeline))
 	}
 
 	return responseDescriptorStatuses
@@ -248,11 +267,12 @@ func (this *fixedRateLimitCacheImpl) Flush() {}
 func NewFixedRateLimitCacheImpl(client Client, perSecondClient Client, timeSource utils.TimeSource,
 	jitterRand *rand.Rand, expirationJitterMaxSeconds int64, localCache *freecache.Cache, nearLimitRatio float32, cacheKeyPrefix string, statsManager stats.Manager,
 	stopCacheKeyIncrementWhenOverlimit bool, useCalendarMonth bool, weekStart time.Weekday, yearStart time.Month,
+	opts ...limiter.Option,
 ) limiter.RateLimitCache {
 	return &fixedRateLimitCacheImpl{
 		client:                             client,
 		perSecondClient:                    perSecondClient,
 		stopCacheKeyIncrementWhenOverlimit: stopCacheKeyIncrementWhenOverlimit,
-		baseRateLimiter:                    limiter.NewBaseRateLimit(timeSource, jitterRand, expirationJitterMaxSeconds, localCache, nearLimitRatio, cacheKeyPrefix, statsManager, useCalendarMonth, weekStart, yearStart),
+		baseRateLimiter:                    limiter.NewBaseRateLimit(timeSource, jitterRand, expirationJitterMaxSeconds, localCache, nearLimitRatio, cacheKeyPrefix, statsManager, useCalendarMonth, weekStart, yearStart, opts...),
 	}
 }
