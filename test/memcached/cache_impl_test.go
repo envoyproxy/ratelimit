@@ -898,3 +898,130 @@ func TestMemcachedNegativeHitsSkipsOverLimitCheck(t *testing.T) {
 	assert.Equal(uint64(0), limits[0].Stats.OverLimit.Value())
 	assert.Equal(uint64(0), limits[0].Stats.OverLimitWithLocalCache.Value())
 }
+
+func TestMemcachedZeroLimitSkipsBackend(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	// No calls to memcached are expected.
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	localCache := freecache.NewCache(100)
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, localCache, sm, 0.8, "", false, time.Thursday, 0)
+
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 1)
+	limits := []*config.RateLimit{
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key_value"), false, false, false, "", nil, false),
+	}
+
+	assert.Equal(
+		[]*pb.RateLimitResponse_DescriptorStatus{
+			{Code: pb.RateLimitResponse_OVER_LIMIT, CurrentLimit: limits[0].Limit, LimitRemaining: 0, DurationUntilReset: utils.CalculateReset(&limits[0].Limit.Unit, timeSource, false, time.Thursday, 0)},
+		},
+		cache.DoLimit(context.Background(), request, limits),
+	)
+	cache.Flush()
+
+	assert.Equal(uint64(1), limits[0].Stats.TotalHits.Value())
+	assert.Equal(uint64(1), limits[0].Stats.OverLimit.Value())
+	assert.Equal(uint64(0), limits[0].Stats.OverLimitWithLocalCache.Value())
+	assert.Equal(int64(0), localCache.EntryCount())
+}
+
+func TestMemcachedZeroLimitWithOtherDescriptor(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, nil, sm, 0.8, "", false, time.Thursday, 0)
+
+	// Only the key with a non-zero limit is fetched and incremented.
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	client.EXPECT().GetMulti([]string{"domain_key4_value4_997200"}).Return(
+		getMultiResult(map[string]int{"domain_key4_value4_997200": 4}), nil,
+	)
+	client.EXPECT().Increment("domain_key4_value4_997200", uint64(1)).Return(uint64(5), nil)
+
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key4", "value4"}}, {{"key5", "value5"}}}, 1)
+	limits := []*config.RateLimit{
+		config.NewRateLimit(15, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key4_value4"), false, false, false, "", nil, false),
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key5_value5"), false, false, false, "", nil, false),
+	}
+
+	assert.Equal(
+		[]*pb.RateLimitResponse_DescriptorStatus{
+			{Code: pb.RateLimitResponse_OK, CurrentLimit: limits[0].Limit, LimitRemaining: 10, DurationUntilReset: utils.CalculateReset(&limits[0].Limit.Unit, timeSource, false, time.Thursday, 0)},
+			{Code: pb.RateLimitResponse_OVER_LIMIT, CurrentLimit: limits[1].Limit, LimitRemaining: 0, DurationUntilReset: utils.CalculateReset(&limits[1].Limit.Unit, timeSource, false, time.Thursday, 0)},
+		},
+		cache.DoLimit(context.Background(), request, limits),
+	)
+	cache.Flush()
+
+	assert.Equal(uint64(1), limits[1].Stats.OverLimit.Value())
+}
+
+func TestMemcachedZeroLimitCheckOnlyAndShadowMode(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	// No calls to memcached are expected.
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, nil, sm, 0.8, "", false, time.Thursday, 0)
+
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	request := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", [][][2]string{{{"key4", "value4"}}, {{"key5", "value5"}}}, []uint64{0, 2})
+	limits := []*config.RateLimit{
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key4_value4"), false, false, false, "", nil, false),
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key5_value5"), false, true, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+	cache.Flush()
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	assert.Equal(uint64(0), limits[0].Stats.OverLimit.Value())
+	assert.Equal(pb.RateLimitResponse_OK, result[1].Code)
+	assert.Equal(uint64(2), limits[1].Stats.OverLimit.Value())
+	assert.Equal(uint64(2), limits[1].Stats.ShadowMode.Value())
+}
+
+func TestMemcachedZeroLimitNegativeHitsStillGoToBackend(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, nil, sm, 0.8, "", false, time.Thursday, 0)
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).AnyTimes()
+	client.EXPECT().GetMulti([]string{"domain_key_value_1234"}).Return(
+		getMultiResult(map[string]int{"domain_key_value_1234": 2}), nil,
+	)
+	client.EXPECT().Decrement("domain_key_value_1234", uint64(2)).Return(uint64(0), nil)
+
+	request := common.NewRateLimitRequestWithNegativeHits(
+		"domain", [][][2]string{{{"key", "value"}}}, []uint64{2}, []bool{true})
+	limits := []*config.RateLimit{config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, false, false, "", nil, false)}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+	cache.Flush()
+
+	assert.Equal(pb.RateLimitResponse_OK, result[0].Code)
+	assert.Equal(uint64(2), limits[0].Stats.TotalNegativeHits.Value())
+	assert.Equal(uint64(0), limits[0].Stats.OverLimit.Value())
+}

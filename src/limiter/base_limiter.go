@@ -105,6 +105,29 @@ func (this *BaseRateLimiter) IsOverLimitWithLocalCache(key string) bool {
 	return false
 }
 
+// Returns `true` if the limit is 0, in which case every request is over the limit and the cache backend does
+// not need to be checked. This also applies to a hits_addend of 0. Negative hits are excluded.
+func (this *BaseRateLimiter) IsAlwaysOverLimit(limit *config.RateLimit, hitsAddend utils.HitsAddend) bool {
+	return limit != nil && !limit.Unlimited && limit.Limit.RequestsPerUnit == 0 && !hitsAddend.IsNegative
+}
+
+// GetResponseDescriptorStatusForZeroLimit generates a response for a limit of 0 without a counter value from
+// the cache backend. All hits are over the limit. The local cache is not set, since the backend is not used for
+// this limit.
+func (this *BaseRateLimiter) GetResponseDescriptorStatusForZeroLimit(limit *config.RateLimit,
+	hitsAddend uint64,
+) *pb.RateLimitResponse_DescriptorStatus {
+	limit.Stats.OverLimit.Add(hitsAddend)
+	responseDescriptorStatus := this.generateResponseDescriptorStatus(pb.RateLimitResponse_OVER_LIMIT, limit.Limit, 0)
+
+	if limit.ShadowMode {
+		logger.Debugf("Limit with key %s, is in shadow_mode", limit.FullKey)
+		responseDescriptorStatus.Code = pb.RateLimitResponse_OK
+		limit.Stats.ShadowMode.Add(hitsAddend)
+	}
+	return responseDescriptorStatus
+}
+
 func (this *BaseRateLimiter) IsOverLimitThresholdReached(limitInfo *LimitInfo) bool {
 	limitInfo.overLimitThreshold = uint64(limitInfo.limit.Limit.RequestsPerUnit)
 	return limitInfo.limitAfterIncrease > limitInfo.overLimitThreshold

@@ -488,6 +488,10 @@ If the descriptor `("remote_address", "50.0.0.5")` is received, the service
 will _attempt the most specific match possible_. This means
 the most specific descriptor at the same level as your request. Thus, key/value is always attempted as a match before just key.
 
+For a descriptor with `requests_per_unit: 0`, the request will not be sent to the underlying cache (Redis/Memcached), and
+the ratelimit instance returns OVER_LIMIT directly. This also applies to a `hits_addend` of 0, but not to negative hits.
+These requests do not go through the local cache, so they are not counted in `over_limit_with_local_cache`.
+
 #### Example 4
 
 The Ratelimit service matches requests to configuration entries with the same level, i.e

@@ -106,6 +106,7 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	cacheKeys := this.baseRateLimiter.GenerateCacheKeys(request, limits, hitsAddends)
 
 	isOverLimitWithLocalCache := make([]bool, len(request.Descriptors))
+	isAlwaysOverLimit := make([]bool, len(request.Descriptors))
 	results := make([]uint64, len(request.Descriptors))
 	currentCount := make([]uint64, len(request.Descriptors))
 	var pipeline, perSecondPipeline, pipelineToGet, perSecondPipelineToGet Pipeline
@@ -119,6 +120,23 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	// Negative hits (decrements) skip this check — they always proceed.
 	for i, cacheKey := range cacheKeys {
 		if cacheKey.Key == "" || hitsAddends[i].IsNegative {
+			continue
+		}
+
+		// A limit of 0 is always over the limit, so there is no need to send the key to redis.
+		if this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
+			if limits[i].ShadowMode {
+				logger.Debugf("Cache key %s would be rate limited by a limit of 0 but shadow mode is enabled on this rule", cacheKey.Key)
+			} else {
+				logger.Debugf("cache key has a limit of 0, not passing to redis: %s", cacheKey.Key)
+			}
+			isAlwaysOverLimit[i] = true
+			overlimitIndexes[i] = true
+			// Treat it as a key that is near limit. If stopCacheKeyIncrementWhenOverlimit is true, the other
+			// keys are then only incremented if they are near limit too.
+			if hitsAddends[i].Value > 0 {
+				isCacheKeyNearlimit = true
+			}
 			continue
 		}
 
@@ -139,7 +157,7 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	// then we check if any of the keys are near limit in redis cache.
 	if this.stopCacheKeyIncrementWhenOverlimit && !isCacheKeyOverlimit {
 		for i, cacheKey := range cacheKeys {
-			if cacheKey.Key == "" || hitsAddends[i].IsNegative {
+			if cacheKey.Key == "" || hitsAddends[i].IsNegative || isAlwaysOverLimit[i] {
 				continue
 			}
 
@@ -164,7 +182,7 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 		}
 
 		for i, cacheKey := range cacheKeys {
-			if cacheKey.Key == "" || hitsAddends[i].IsNegative {
+			if cacheKey.Key == "" || hitsAddends[i].IsNegative || isAlwaysOverLimit[i] {
 				continue
 			}
 			// Now fetch the pipeline.
@@ -223,7 +241,10 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	responseDescriptorStatuses := make([]*pb.RateLimitResponse_DescriptorStatus,
 		len(request.Descriptors))
 	for i, cacheKey := range cacheKeys {
-		if hitsAddends[i].IsNegative {
+		if isAlwaysOverLimit[i] {
+			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForZeroLimit(
+				limits[i], hitsAddends[i].Value)
+		} else if hitsAddends[i].IsNegative {
 			// Negative hits (refunds) always return OK with the remaining capacity,
 			// even if the post-decrement counter is still above the limit.
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForNegativeHits(

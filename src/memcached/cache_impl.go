@@ -91,6 +91,12 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 			continue
 		}
 
+		// A limit of 0 is always over the limit, so there is no need to fetch or increment the key.
+		if this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
+			logger.Debugf("cache key has a limit of 0, not passing to memcached: %s", cacheKey.Key)
+			continue
+		}
+
 		// Check if key is over the limit in local cache.
 		if this.baseRateLimiter.IsOverLimitWithLocalCache(cacheKey.Key) {
 			isOverLimitWithLocalCache[i] = true
@@ -126,6 +132,11 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 	}
 
 	for i, cacheKey := range cacheKeys {
+		if this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
+			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForZeroLimit(
+				limits[i], hitsAddends[i].Value)
+			continue
+		}
 
 		rawMemcacheValue, ok := memcacheValues[cacheKey.Key]
 		var limitBeforeIncrease uint64
@@ -188,7 +199,7 @@ func (this *rateLimitMemcacheImpl) increaseAsync(cacheKeys []limiter.CacheKey, i
 ) {
 	defer this.waitGroup.Done()
 	for i, cacheKey := range cacheKeys {
-		if cacheKey.Key == "" || isOverLimitWithLocalCache[i] {
+		if cacheKey.Key == "" || isOverLimitWithLocalCache[i] || this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
 			continue
 		}
 
