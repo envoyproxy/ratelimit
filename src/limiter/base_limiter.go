@@ -76,7 +76,8 @@ func (this *BaseRateLimiter) GenerateCacheKeys(request *pb.RateLimitRequest,
 		// so that we can keep the arrays all the same size.
 		cacheKeys[i] = this.cacheKeyGenerator.GenerateCacheKey(request.Domain, request.Descriptors[i], limits[i], now)
 		// Increase statistics for limits hit by their respective requests.
-		if limits[i] != nil {
+		// CHECK requests are read-only probes, so they do not mutate hit counters.
+		if limits[i] != nil && request.QuotaMode != pb.QuotaMode_CHECK {
 			if hitsAddends[i].IsNegative {
 				limits[i].Stats.TotalNegativeHits.Add(hitsAddends[i].Value)
 			} else {
@@ -174,12 +175,48 @@ func (this *BaseRateLimiter) GetResponseDescriptorStatus(key string, limitInfo *
 	return responseDescriptorStatus
 }
 
+// GetResponseDescriptorStatusForCheck evaluates a read-only CHECK descriptor
+// without recording stats or updating localCache. LimitRemaining reports the
+// current unconsumed budget (clamped at 0), and per-descriptor ShadowMode
+// rewrites OVER_LIMIT to OK without mutating stats.
+func (this *BaseRateLimiter) GetResponseDescriptorStatusForCheck(key string, limit *config.RateLimit,
+	currentValue uint64, hitsAddend uint64, isOverLimitWithLocalCache bool,
+) *pb.RateLimitResponse_DescriptorStatus {
+	if key == "" {
+		return this.generateResponseDescriptorStatus(pb.RateLimitResponse_OK, nil, 0)
+	}
+
+	var isOverLimit bool
+	var limitRemaining uint32
+	if isOverLimitWithLocalCache {
+		isOverLimit = true
+	} else {
+		overLimitThreshold := uint64(limit.Limit.RequestsPerUnit)
+		if currentValue < overLimitThreshold {
+			limitRemaining = uint32(overLimitThreshold - currentValue)
+		}
+		// Compare via subtraction to avoid uint64 overflow for large hitsAddend values.
+		isOverLimit = currentValue > overLimitThreshold || hitsAddend > overLimitThreshold-currentValue
+	}
+
+	code := pb.RateLimitResponse_OK
+	if isOverLimit && !limit.ShadowMode {
+		code = pb.RateLimitResponse_OVER_LIMIT
+	}
+
+	return this.generateResponseDescriptorStatus(code, limit.Limit, limitRemaining)
+}
+
 // GetResponseDescriptorStatusForNegativeHits generates a response for a negative-hit
 // (decrement/refund) request. Refunds release capacity rather than consuming it, so they
 // always return OK regardless of the counter value and never trigger over-limit side
 // effects (over-limit stats, local-cache poisoning). currentValue is the counter value
 // after the decrement; LimitRemaining is reported as the remaining capacity, clamped at 0
 // in case the counter is still above the limit.
+//
+// A refund that brings the counter back to the limit or below evicts the key from
+// localCache. The eviction only reaches this process: other replicas keep their
+// entry until the window ends.
 func (this *BaseRateLimiter) GetResponseDescriptorStatusForNegativeHits(key string, limit *config.RateLimit,
 	currentValue uint64,
 ) *pb.RateLimitResponse_DescriptorStatus {
@@ -188,6 +225,11 @@ func (this *BaseRateLimiter) GetResponseDescriptorStatusForNegativeHits(key stri
 	}
 
 	overLimitThreshold := uint64(limit.Limit.RequestsPerUnit)
+	if this.localCache != nil && currentValue <= overLimitThreshold {
+		// Without the eviction, the stale entry keeps rejecting requests for the
+		// rest of the window although the refund restored capacity.
+		this.localCache.Del([]byte(key))
+	}
 	var limitRemaining uint64
 	if overLimitThreshold > currentValue {
 		limitRemaining = overLimitThreshold - currentValue

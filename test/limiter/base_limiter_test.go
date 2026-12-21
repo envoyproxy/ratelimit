@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"math"
 	"math/rand"
 	"strconv"
 	"testing"
@@ -444,4 +445,221 @@ func TestGetResponseStatusBelowLimitShadowMode(t *testing.T) {
 	assert.Equal(uint64(1), limits[0].Stats.WithinLimit.Value())
 	// No shadow_mode so, no stats change
 	assert.Equal(uint64(0), limits[0].Stats.ShadowMode.Value())
+}
+
+func TestGenerateCacheKeysCheckSkipsStats(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	timeSource.EXPECT().UnixNow().Return(int64(1234))
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	baseRateLimit := limiter.NewBaseRateLimit(timeSource, nil, 3600, nil, 0.8, "", sm, false, time.Thursday, 0)
+
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 5)
+	request.QuotaMode = pb.QuotaMode_CHECK
+	limits := []*config.RateLimit{config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, false, false, "", nil, false)}
+
+	cacheKeys := baseRateLimit.GenerateCacheKeys(request, limits, []utils.HitsAddend{{Value: 5}})
+	assert.Equal("domain_key_value_1234", cacheKeys[0].Key)
+	assert.Equal(uint64(0), limits[0].Stats.TotalHits.Value())
+	assert.Equal(uint64(0), limits[0].Stats.TotalNegativeHits.Value())
+}
+
+func TestGetResponseDescriptorStatusForCheck(t *testing.T) {
+	testCases := []struct {
+		name              string
+		key               string
+		limitPerUnit      uint32
+		shadowMode        bool
+		currentValue      uint64
+		hitsAddend        uint64
+		overLimitLocal    bool
+		expectedCode      pb.RateLimitResponse_Code
+		expectedRemaining uint32
+		expectLimit       bool
+	}{
+		{
+			name:              "empty key returns OK with nil limit",
+			key:               "",
+			expectedCode:      pb.RateLimitResponse_OK,
+			expectedRemaining: 0,
+			expectLimit:       false,
+		},
+		{
+			name:              "under limit reports unconsumed remaining budget",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			currentValue:      3,
+			hitsAddend:        4,
+			expectedCode:      pb.RateLimitResponse_OK,
+			expectedRemaining: 7,
+			expectLimit:       true,
+		},
+		{
+			name:              "exact threshold match is OK with unconsumed budget",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			currentValue:      3,
+			hitsAddend:        7,
+			expectedCode:      pb.RateLimitResponse_OK,
+			expectedRemaining: 7,
+			expectLimit:       true,
+		},
+		{
+			name:              "exceeding limit preserves positive unconsumed budget",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			currentValue:      8,
+			hitsAddend:        5,
+			expectedCode:      pb.RateLimitResponse_OVER_LIMIT,
+			expectedRemaining: 2,
+			expectLimit:       true,
+		},
+		{
+			name:              "at limit with zero hits is OK",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			currentValue:      10,
+			hitsAddend:        0,
+			expectedCode:      pb.RateLimitResponse_OK,
+			expectedRemaining: 0,
+			expectLimit:       true,
+		},
+		{
+			name:              "at limit with one hit is OVER_LIMIT",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			currentValue:      10,
+			hitsAddend:        1,
+			expectedCode:      pb.RateLimitResponse_OVER_LIMIT,
+			expectedRemaining: 0,
+			expectLimit:       true,
+		},
+		{
+			name:              "above limit clamps remaining at zero",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			currentValue:      15,
+			hitsAddend:        0,
+			expectedCode:      pb.RateLimitResponse_OVER_LIMIT,
+			expectedRemaining: 0,
+			expectLimit:       true,
+		},
+		{
+			name:              "large hitsAddend does not overflow uint64",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			currentValue:      3,
+			hitsAddend:        math.MaxUint64,
+			expectedCode:      pb.RateLimitResponse_OVER_LIMIT,
+			expectedRemaining: 7,
+			expectLimit:       true,
+		},
+		{
+			name:              "local cache over limit fast-paths with zero remaining",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			overLimitLocal:    true,
+			hitsAddend:        1,
+			expectedCode:      pb.RateLimitResponse_OVER_LIMIT,
+			expectedRemaining: 0,
+			expectLimit:       true,
+		},
+		{
+			name:              "shadow mode rewrites OVER_LIMIT to OK without mutating stats",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			shadowMode:        true,
+			currentValue:      8,
+			hitsAddend:        5,
+			expectedCode:      pb.RateLimitResponse_OK,
+			expectedRemaining: 2,
+			expectLimit:       true,
+		},
+		{
+			name:              "shadow mode rewrites local-cache OVER_LIMIT to OK",
+			key:               "domain_key_value_1234",
+			limitPerUnit:      10,
+			shadowMode:        true,
+			overLimitLocal:    true,
+			hitsAddend:        1,
+			expectedCode:      pb.RateLimitResponse_OK,
+			expectedRemaining: 0,
+			expectLimit:       true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			controller := gomock.NewController(t)
+			defer controller.Finish()
+
+			timeSource := mock_utils.NewMockTimeSource(controller)
+			localCache := freecache.NewCache(1024 * 1024)
+			statsStore := stats.NewStore(stats.NewNullSink(), false)
+			sm := mockstats.NewMockStatManager(statsStore)
+			baseRateLimit := limiter.NewBaseRateLimit(timeSource, nil, 3600, localCache, 0.8, "", sm, false, time.Thursday, 0)
+
+			var limit *config.RateLimit
+			if tc.expectLimit {
+				timeSource.EXPECT().UnixNow().Return(int64(1234))
+				limit = config.NewRateLimit(tc.limitPerUnit, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, tc.shadowMode, false, "", nil, false)
+			}
+
+			status := baseRateLimit.GetResponseDescriptorStatusForCheck(tc.key, limit, tc.currentValue, tc.hitsAddend, tc.overLimitLocal)
+			assert.Equal(tc.expectedCode, status.GetCode())
+			assert.Equal(tc.expectedRemaining, status.GetLimitRemaining())
+			if tc.expectLimit {
+				assert.Equal(limit.Limit, status.GetCurrentLimit())
+				assert.Equal(uint64(0), limit.Stats.TotalHits.Value())
+				assert.Equal(uint64(0), limit.Stats.OverLimit.Value())
+				assert.Equal(uint64(0), limit.Stats.OverLimitWithLocalCache.Value())
+				assert.Equal(uint64(0), limit.Stats.NearLimit.Value())
+				assert.Equal(uint64(0), limit.Stats.WithinLimit.Value())
+				assert.Equal(uint64(0), limit.Stats.ShadowMode.Value())
+				assert.False(baseRateLimit.IsOverLimitWithLocalCache(tc.key))
+			} else {
+				assert.Nil(status.GetCurrentLimit())
+			}
+		})
+	}
+}
+
+func TestGetResponseDescriptorStatusForNegativeHitsEvictsLocalCache(t *testing.T) {
+	testCases := []struct {
+		name          string
+		currentValue  uint64
+		expectEvicted bool
+	}{
+		{name: "counter below the limit evicts the entry", currentValue: 8, expectEvicted: true},
+		{name: "counter at the limit evicts the entry", currentValue: 10, expectEvicted: true},
+		{name: "counter above the limit keeps the entry", currentValue: 12, expectEvicted: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			controller := gomock.NewController(t)
+			defer controller.Finish()
+
+			timeSource := mock_utils.NewMockTimeSource(controller)
+			timeSource.EXPECT().UnixNow().Return(int64(1234)).AnyTimes()
+			localCache := freecache.NewCache(1024 * 1024)
+			statsStore := stats.NewStore(stats.NewNullSink(), false)
+			sm := mockstats.NewMockStatManager(statsStore)
+			baseRateLimit := limiter.NewBaseRateLimit(timeSource, nil, 3600, localCache, 0.8, "", sm, false, time.Thursday, 0)
+			limit := config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, false, false, "", nil, false)
+
+			const key = "domain_key_value_1234"
+			assert.NoError(localCache.Set([]byte(key), []byte{}, 60))
+
+			status := baseRateLimit.GetResponseDescriptorStatusForNegativeHits(key, limit, tc.currentValue)
+			assert.Equal(pb.RateLimitResponse_OK, status.GetCode())
+			assert.Equal(!tc.expectEvicted, baseRateLimit.IsOverLimitWithLocalCache(key))
+		})
+	}
 }
