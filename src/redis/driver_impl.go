@@ -377,11 +377,11 @@ func newClientImpl(ctx context.Context, scope stats.Scope, useTls bool, auth, re
 		var err error
 		switch strings.ToLower(redisType) {
 		case "single":
-			logger.Warnf("Creating single with urls %v", url)
+			logger.Warnf("Creating single with urls %v", maskedUrl)
 			client, err = poolFunc(ctx, redisSocketType, url)
 		case "cluster":
 			urls := strings.Split(url, ",")
-			logger.Warnf("Creating cluster with urls %v", urls)
+			logger.Warnf("Creating cluster with urls %v", strings.Split(maskedUrl, ","))
 			clusterConfig := radix.ClusterConfig{
 				PoolConfig: poolConfig,
 			}
