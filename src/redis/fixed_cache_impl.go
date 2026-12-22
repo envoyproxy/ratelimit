@@ -15,6 +15,7 @@ import (
 	logger "github.com/sirupsen/logrus"
 	"golang.org/x/net/context"
 
+	"github.com/envoyproxy/ratelimit/src/assert"
 	"github.com/envoyproxy/ratelimit/src/config"
 	"github.com/envoyproxy/ratelimit/src/limiter"
 	"github.com/envoyproxy/ratelimit/src/utils"
@@ -100,6 +101,8 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 ) []*pb.RateLimitResponse_DescriptorStatus {
 	logger.Debugf("starting cache lookup")
 
+	isCheck := request.QuotaMode == pb.QuotaMode_CHECK
+	isConsume := request.QuotaMode == pb.QuotaMode_CONSUME
 	hitsAddends := utils.GetHitsAddends(request)
 
 	// First build a list of all cache keys that we are actually going to hit.
@@ -116,9 +119,12 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	isCacheKeyOverlimit := false
 	isCacheKeyNearlimit := false
 
-	// Check if any of the keys are already to the over limit in cache.
-	// Negative hits (decrements) skip this check — they always proceed.
+	// Check if any of the keys have a limit of 0 or are already over the limit in local cache.
+	// Negative hits skip both checks and CONSUME skips the local cache check so updates always execute.
 	for i, cacheKey := range cacheKeys {
+		if isCheck {
+			assert.Assert(!hitsAddends[i].IsNegative)
+		}
 		if cacheKey.Key == "" || hitsAddends[i].IsNegative {
 			continue
 		}
@@ -140,6 +146,10 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 			continue
 		}
 
+		if isConsume {
+			continue
+		}
+
 		// Check if key is over the limit in local cache.
 		if this.baseRateLimiter.IsOverLimitWithLocalCache(cacheKey.Key) {
 			if limits[i].ShadowMode {
@@ -153,9 +163,10 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 		}
 	}
 
-	// If none of the keys are over limit in local cache and the stopCacheKeyIncrementWhenOverlimit is true,
-	// then we check if any of the keys are near limit in redis cache.
-	if this.stopCacheKeyIncrementWhenOverlimit && !isCacheKeyOverlimit {
+	// If none of the keys are over limit in local cache and stopCacheKeyIncrementWhenOverlimit is true,
+	// check whether any key is at the over-limit threshold in Redis. Skip this pre-read for CHECK
+	// (the main pipeline below already issues GET) and CONSUME (updates apply unconditionally).
+	if this.stopCacheKeyIncrementWhenOverlimit && !isCacheKeyOverlimit && !isCheck && !isConsume {
 		for i, cacheKey := range cacheKeys {
 			if cacheKey.Key == "" || hitsAddends[i].IsNegative || isAlwaysOverLimit[i] {
 				continue
@@ -206,14 +217,21 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 
 		logger.Debugf("looking up cache key: %s", cacheKey.Key)
 
+		client, p := this.selectPipeline(cacheKey, &pipeline, &perSecondPipeline)
+		if isCheck || (isConsume && hitsAddends[i].Value == 0) {
+			pipelineAppendtoGet(client, p, cacheKey.Key, &results[i])
+			continue
+		}
+
 		expirationSeconds := this.baseRateLimiter.ExpirationSeconds(limits[i].Limit.Unit)
 		if this.baseRateLimiter.ExpirationJitterMaxSeconds > 0 {
 			expirationSeconds += this.baseRateLimiter.JitterRand.Int63n(this.baseRateLimiter.ExpirationJitterMaxSeconds)
 		}
 
-		client, p := this.selectPipeline(cacheKey, &pipeline, &perSecondPipeline)
 		if hitsAddends[i].IsNegative {
 			pipelineAppendDecrement(client, p, cacheKey.Key, hitsAddends[i].Value, &results[i], expirationSeconds)
+		} else if isConsume {
+			pipelineAppend(client, p, cacheKey.Key, hitsAddends[i].Value, &results[i], expirationSeconds)
 		} else {
 			pipelineAppend(client, p, cacheKey.Key, this.getHitsAddendValue(hitsAddends[i].Value,
 				isCacheKeyOverlimit, isCacheKeyNearlimit, nearlimitIndexes[i]), &results[i], expirationSeconds)
@@ -241,7 +259,10 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	responseDescriptorStatuses := make([]*pb.RateLimitResponse_DescriptorStatus,
 		len(request.Descriptors))
 	for i, cacheKey := range cacheKeys {
-		if isAlwaysOverLimit[i] {
+		if isCheck {
+			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForCheck(
+				cacheKey.Key, limits[i], results[i], hitsAddends[i].Value, isOverLimitWithLocalCache[i] || isAlwaysOverLimit[i])
+		} else if isAlwaysOverLimit[i] {
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForZeroLimit(
 				limits[i], hitsAddends[i].Value)
 		} else if hitsAddends[i].IsNegative {

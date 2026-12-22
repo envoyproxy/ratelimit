@@ -39,6 +39,7 @@ import (
 
 	pb "github.com/envoyproxy/go-control-plane/envoy/service/ratelimit/v3"
 
+	"github.com/envoyproxy/ratelimit/src/assert"
 	"github.com/envoyproxy/ratelimit/src/config"
 	"github.com/envoyproxy/ratelimit/src/limiter"
 	"github.com/envoyproxy/ratelimit/src/settings"
@@ -70,6 +71,9 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 ) []*pb.RateLimitResponse_DescriptorStatus {
 	logger.Debugf("starting cache lookup")
 
+	isCheck := request.QuotaMode == pb.QuotaMode_CHECK
+	isConsume := request.QuotaMode == pb.QuotaMode_CONSUME
+
 	// request.HitsAddend could be 0 (default value) if not specified by the caller in the Ratelimit request.
 	hitsAddends := utils.GetHitsAddends(request)
 
@@ -81,19 +85,22 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 	keysToGet := make([]string, 0, len(request.Descriptors))
 
 	for i, cacheKey := range cacheKeys {
-		if cacheKey.Key == "" {
-			continue
+		if isCheck {
+			assert.Assert(!hitsAddends[i].IsNegative)
 		}
-
-		// Negative hits skip the over-limit check — they always proceed.
-		if hitsAddends[i].IsNegative {
-			keysToGet = append(keysToGet, cacheKey.Key)
+		if cacheKey.Key == "" {
 			continue
 		}
 
 		// A limit of 0 is always over the limit, so there is no need to fetch or increment the key.
 		if this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
 			logger.Debugf("cache key has a limit of 0, not passing to memcached: %s", cacheKey.Key)
+			continue
+		}
+
+		// Negative hits and CONSUME skip the over-limit check so updates always execute.
+		if hitsAddends[i].IsNegative || isConsume {
+			keysToGet = append(keysToGet, cacheKey.Key)
 			continue
 		}
 
@@ -132,11 +139,7 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 	}
 
 	for i, cacheKey := range cacheKeys {
-		if this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
-			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForZeroLimit(
-				limits[i], hitsAddends[i].Value)
-			continue
-		}
+		isAlwaysOverLimit := this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i])
 
 		rawMemcacheValue, ok := memcacheValues[cacheKey.Key]
 		var limitBeforeIncrease uint64
@@ -149,7 +152,13 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 			}
 		}
 
-		if hitsAddends[i].IsNegative {
+		if isCheck {
+			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForCheck(
+				cacheKey.Key, limits[i], limitBeforeIncrease, hitsAddends[i].Value, isOverLimitWithLocalCache[i] || isAlwaysOverLimit)
+		} else if isAlwaysOverLimit {
+			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForZeroLimit(
+				limits[i], hitsAddends[i].Value)
+		} else if hitsAddends[i].IsNegative {
 			// Predict the post-decrement value (guard against uint64 underflow).
 			var limitAfterDecrease uint64
 			if limitBeforeIncrease > hitsAddends[i].Value {
@@ -169,10 +178,12 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 		}
 	}
 
-	this.waitGroup.Add(1)
-	runAsync(func() { this.increaseAsync(cacheKeys, isOverLimitWithLocalCache, limits, hitsAddends) })
-	if AutoFlushForIntegrationTests {
-		this.Flush()
+	if !isCheck {
+		this.waitGroup.Add(1)
+		runAsync(func() { this.increaseAsync(cacheKeys, isOverLimitWithLocalCache, limits, hitsAddends, isConsume) })
+		if AutoFlushForIntegrationTests {
+			this.Flush()
+		}
 	}
 
 	return responseDescriptorStatuses
@@ -195,11 +206,12 @@ func (this *rateLimitMemcacheImpl) memcacheExpiration(expirationSeconds int64) i
 }
 
 func (this *rateLimitMemcacheImpl) increaseAsync(cacheKeys []limiter.CacheKey, isOverLimitWithLocalCache []bool,
-	limits []*config.RateLimit, hitsAddends []utils.HitsAddend,
+	limits []*config.RateLimit, hitsAddends []utils.HitsAddend, skipZeroHits bool,
 ) {
 	defer this.waitGroup.Done()
 	for i, cacheKey := range cacheKeys {
-		if cacheKey.Key == "" || isOverLimitWithLocalCache[i] || this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
+		if cacheKey.Key == "" || isOverLimitWithLocalCache[i] || (skipZeroHits && hitsAddends[i].Value == 0) ||
+			this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
 			continue
 		}
 

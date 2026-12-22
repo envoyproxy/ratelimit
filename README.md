@@ -65,6 +65,7 @@
 - [Local Cache](#local-cache)
 - [Redis](#redis)
   - [Redis type](#redis-type)
+  - [Valkey](#valkey)
   - [Connection Pool Settings](#connection-pool-settings)
     - [Pool Size](#pool-size)
     - [Connection Timeout](#connection-timeout)
@@ -176,6 +177,11 @@ Support for [v2 rls proto](https://github.com/envoyproxy/data-plane-api/blob/mas
 - To compile and run tests:
   ```bash
   make tests
+  ```
+- To run the full integration suite in a container, which is what CI does. The second target runs the same suite with Valkey serving the Redis protocol instead of Redis:
+  ```bash
+  make docker_tests
+  make docker_tests_valkey
   ```
 - To run the server locally using some sensible default settings you can do this (this will setup the server to read the configuration files from the path you specify):
   ```bash
@@ -1110,6 +1116,7 @@ Each Redis client reports under `ratelimit.redis_pool` (and `ratelimit.redis_per
 cx_active               # open connections (gauge)
 cx_total                # connections opened
 cx_connect_error        # failed connection attempts
+cx_connect_time         # time to open a connection, including TLS and AUTH, in milliseconds (timer)
 cx_local_close          # connections closed
 cx_local_close_error    # connections closed after an error (I/O timeout, reset, ...)
 cmd_inflight            # Redis commands (pipelines) in flight, including those whose caller gave up (gauge)
@@ -1395,6 +1402,26 @@ The deployment type can be specified with the `REDIS_TYPE` / `REDIS_PERSECOND_TY
 1. "single": Depending on the socket type defined, either a single hostname:port pair or a unix domain socket reference.
 1. "sentinel": A comma separated list with the first string as the master name of the sentinel cluster followed by hostname:port pairs. The list size should be >= 2. The first item is the name of the master and the rest are the sentinels.
 1. "cluster": A comma separated list of hostname:port pairs with all the nodes in the cluster.
+
+## Valkey
+
+Ratelimit reaches its caching layer over the Redis protocol, using [radix](https://github.com/mediocregopher/radix). Valkey serves that protocol, so it can be used in place of Redis without any configuration change: point `REDIS_URL` at the Valkey endpoint and leave the rest of the settings above as they are. There is no separate Valkey socket type, URL variable, or client.
+
+Redis and Valkey have developed independently since Redis 7.2, so this is asserted rather than assumed. `make tests_with_valkey` runs the same integration suite as `make tests_with_redis` with `valkey-server` in place of `redis-server`, and CI runs both (`build` and `build-valkey`) on every pull request; see the CI log for the exact Valkey version under test, since the Debian package it installs moves independently of this document. Each run also checks that the server actually listening on the store's port self-reports as the store that run selected, and fails before testing if it does not.
+
+What the Valkey run covers, because the integration suite exercises it against both stores identically:
+
+- The single, sentinel, and cluster deployment types described above
+- The stunnel-fronted TLS paths
+- Password authentication (`REDIS_AUTH`)
+- The negative-hits `EVAL` path and the stop-increment-when-over-limit `GET` path
+
+What it does not cover:
+
+- AWS ElastiCache IAM authentication (ElastiCache-specific; there is no equivalent for Valkey)
+- Any Valkey major version other than the one Debian trixie packages, since the integration image installs from Debian's `apt` repository rather than a third-party source
+
+Redis remains the default everywhere: in `docker-compose.yml`, in the examples, and in `make tests_with_redis`.
 
 ## Connection Pool Settings
 

@@ -2089,3 +2089,291 @@ func TestServiceGlobalQuotaModeUnconfiguredDescriptor(test *testing.T) {
 	// unconfigured descriptor holds no quota and must not vote.
 	t.assert.Equal(pb.RateLimitResponse_OVER_LIMIT, response.OverallCode)
 }
+
+func TestServiceQuotaModeMirroring(test *testing.T) {
+	modes := []pb.QuotaMode{
+		pb.QuotaMode_DEFAULT,
+		pb.QuotaMode_CHECK_AND_CONSUME,
+		pb.QuotaMode_CHECK,
+		pb.QuotaMode_CONSUME,
+	}
+
+	for _, mode := range modes {
+		test.Run(mode.String(), func(test *testing.T) {
+			t := commonSetup(test)
+			defer t.controller.Finish()
+			service := t.setupBasicService()
+
+			request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 1)
+			request.QuotaMode = mode
+			limits := []*config.RateLimit{
+				config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, t.statsManager.NewStats("key_value"), false, false, false, "", nil, false),
+			}
+			t.config.EXPECT().GetLimit(context.Background(), "domain", request.Descriptors[0]).Return(limits[0])
+			t.cache.EXPECT().DoLimit(context.Background(), request, limits).Return(
+				[]*pb.RateLimitResponse_DescriptorStatus{
+					{Code: pb.RateLimitResponse_OK, CurrentLimit: limits[0].Limit, LimitRemaining: 9},
+				})
+
+			response, err := service.ShouldRateLimit(context.Background(), request)
+			t.assert.NoError(err)
+			t.assert.Equal(pb.RateLimitResponse_OK, response.OverallCode)
+			t.assert.Equal(mode, response.QuotaMode)
+		})
+	}
+}
+
+func TestServiceQuotaModeValidation(test *testing.T) {
+	test.Run("unsupported quota mode", func(test *testing.T) {
+		t := commonSetup(test)
+		defer t.controller.Finish()
+		service := t.setupBasicService()
+		serviceStats := t.statsManager.NewServiceStats()
+
+		request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 1)
+		request.QuotaMode = pb.QuotaMode(99)
+
+		response, err := service.ShouldRateLimit(context.Background(), request)
+		t.assert.Nil(response)
+		t.assert.EqualError(err, "unsupported quota mode: 99")
+		t.assert.EqualValues(1, serviceStats.ShouldRateLimit.ServiceError.Value())
+	})
+
+	test.Run("negative quota mode", func(test *testing.T) {
+		t := commonSetup(test)
+		defer t.controller.Finish()
+		service := t.setupBasicService()
+		serviceStats := t.statsManager.NewServiceStats()
+
+		request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 1)
+		request.QuotaMode = pb.QuotaMode(-1)
+
+		response, err := service.ShouldRateLimit(context.Background(), request)
+		t.assert.Nil(response)
+		t.assert.EqualError(err, "unsupported quota mode: -1")
+		t.assert.EqualValues(1, serviceStats.ShouldRateLimit.ServiceError.Value())
+	})
+
+	test.Run("CHECK rejects is_negative_hits on any descriptor", func(test *testing.T) {
+		t := commonSetup(test)
+		defer t.controller.Finish()
+		service := t.setupBasicService()
+		serviceStats := t.statsManager.NewServiceStats()
+
+		request := common.NewRateLimitRequestWithNegativeHits(
+			"domain",
+			[][][2]string{{{"key1", "val1"}}, {{"key2", "val2"}}},
+			[]uint64{1, 2},
+			[]bool{false, true},
+		)
+		request.QuotaMode = pb.QuotaMode_CHECK
+
+		response, err := service.ShouldRateLimit(context.Background(), request)
+		t.assert.Nil(response)
+		t.assert.EqualError(err, "is_negative_hits is not supported in CHECK quota mode")
+		t.assert.EqualValues(1, serviceStats.ShouldRateLimit.ServiceError.Value())
+	})
+}
+
+func TestServiceQuotaModeGlobalShadowMode(test *testing.T) {
+	test.Setenv("SHADOW_MODE", "true")
+	t := commonSetup(test)
+	defer t.controller.Finish()
+	service := t.setupBasicService()
+	serviceStats := t.statsManager.NewServiceStats()
+
+	limit := config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, t.statsManager.NewStats("key_value"), false, false, false, "", nil, false)
+	limits := []*config.RateLimit{limit}
+	overLimitStatus := []*pb.RateLimitResponse_DescriptorStatus{
+		{Code: pb.RateLimitResponse_OVER_LIMIT, CurrentLimit: limit.Limit, LimitRemaining: 0},
+	}
+
+	checkReq := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 1)
+	checkReq.QuotaMode = pb.QuotaMode_CHECK
+	t.config.EXPECT().GetLimit(context.Background(), "domain", checkReq.Descriptors[0]).Return(limit)
+	t.cache.EXPECT().DoLimit(context.Background(), checkReq, limits).Return(overLimitStatus)
+
+	checkResp, err := service.ShouldRateLimit(context.Background(), checkReq)
+	t.assert.NoError(err)
+	t.assert.Equal(pb.RateLimitResponse_OK, checkResp.OverallCode)
+	t.assert.Equal(pb.QuotaMode_CHECK, checkResp.QuotaMode)
+	t.assert.EqualValues(0, serviceStats.GlobalShadowMode.Value())
+
+	consumeReq := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 1)
+	consumeReq.QuotaMode = pb.QuotaMode_CONSUME
+	t.config.EXPECT().GetLimit(context.Background(), "domain", consumeReq.Descriptors[0]).Return(limit)
+	t.cache.EXPECT().DoLimit(context.Background(), consumeReq, limits).Return(overLimitStatus)
+
+	consumeResp, err := service.ShouldRateLimit(context.Background(), consumeReq)
+	t.assert.NoError(err)
+	t.assert.Equal(pb.RateLimitResponse_OK, consumeResp.OverallCode)
+	t.assert.Equal(pb.QuotaMode_CONSUME, consumeResp.QuotaMode)
+	t.assert.EqualValues(1, serviceStats.GlobalShadowMode.Value())
+}
+
+func headerPairs(headers []*core.HeaderValue) [][2]string {
+	var pairs [][2]string
+	for _, header := range headers {
+		pairs = append(pairs, [2]string{header.Key, header.Value})
+	}
+	return pairs
+}
+
+// A CHECK request can be over the limit while LimitRemaining is still positive.
+// The headers must describe the descriptor that rejects the request, not the
+// one with the lowest LimitRemaining.
+func TestServiceQuotaModeCheckHeaders(test *testing.T) {
+	type descriptorCase struct {
+		requestsPerUnit uint32
+		quotaMode       bool
+		code            pb.RateLimitResponse_Code
+		limitRemaining  uint32
+	}
+	testCases := []struct {
+		name                    string
+		env                     []string
+		descriptors             []descriptorCase
+		expectedCode            pb.RateLimitResponse_Code
+		expectedResponseHeaders [][2]string
+		expectedRequestHeaders  [][2]string
+	}{
+		{
+			name: "over limit descriptor wins over a lower remaining budget",
+			env:  []string{"LIMIT_PER_UNIT_HEADERS_ENABLED", "LIMIT_RESPONSE_HEADERS_ENABLED", "LIMIT_REQUEST_HEADERS_ENABLED"},
+			descriptors: []descriptorCase{
+				{requestsPerUnit: 10, code: pb.RateLimitResponse_OVER_LIMIT, limitRemaining: 2},
+				{requestsPerUnit: 100, code: pb.RateLimitResponse_OK, limitRemaining: 1},
+			},
+			expectedCode: pb.RateLimitResponse_OVER_LIMIT,
+			expectedResponseHeaders: [][2]string{
+				{"RateLimit-Limit-Minutes", "10"},
+				{"RateLimit-Remaining-Minutes", "2"},
+				{"RateLimit-Limit", "10"},
+				{"RateLimit-Remaining", "2"},
+				{"RateLimit-Reset", "58"},
+			},
+			expectedRequestHeaders: [][2]string{
+				{"RateLimit-Limit", "10"},
+				{"RateLimit-Remaining", "2"},
+				{"RateLimit-Reset", "58"},
+			},
+		},
+		{
+			name: "lowest remaining budget wins among over limit descriptors",
+			env:  []string{"LIMIT_RESPONSE_HEADERS_ENABLED"},
+			descriptors: []descriptorCase{
+				{requestsPerUnit: 10, code: pb.RateLimitResponse_OVER_LIMIT, limitRemaining: 5},
+				{requestsPerUnit: 20, code: pb.RateLimitResponse_OVER_LIMIT, limitRemaining: 2},
+				{requestsPerUnit: 30, code: pb.RateLimitResponse_OVER_LIMIT, limitRemaining: 4},
+			},
+			expectedCode: pb.RateLimitResponse_OVER_LIMIT,
+			expectedResponseHeaders: [][2]string{
+				{"RateLimit-Limit", "20"},
+				{"RateLimit-Remaining", "2"},
+				{"RateLimit-Reset", "58"},
+			},
+		},
+		{
+			name: "over limit quota descriptor wins over a lower remaining budget",
+			env:  []string{"LIMIT_PER_UNIT_HEADERS_ENABLED", "LIMIT_RESPONSE_HEADERS_ENABLED"},
+			descriptors: []descriptorCase{
+				{requestsPerUnit: 100, quotaMode: true, code: pb.RateLimitResponse_OK, limitRemaining: 1},
+				{requestsPerUnit: 10, quotaMode: true, code: pb.RateLimitResponse_OVER_LIMIT, limitRemaining: 2},
+			},
+			expectedCode: pb.RateLimitResponse_OVER_LIMIT,
+			expectedResponseHeaders: [][2]string{
+				{"RateLimit-Limit-Minutes", "10"},
+				{"RateLimit-Remaining-Minutes", "2"},
+				{"RateLimit-Limit", "10"},
+				{"RateLimit-Remaining", "2"},
+				{"RateLimit-Reset", "58"},
+			},
+		},
+		{
+			name: "rejecting non-quota descriptor is kept over an exhausted quota descriptor",
+			env:  []string{"LIMIT_RESPONSE_HEADERS_ENABLED"},
+			descriptors: []descriptorCase{
+				{requestsPerUnit: 10, code: pb.RateLimitResponse_OVER_LIMIT, limitRemaining: 3},
+				{requestsPerUnit: 50, quotaMode: true, code: pb.RateLimitResponse_OVER_LIMIT, limitRemaining: 0},
+			},
+			expectedCode: pb.RateLimitResponse_OVER_LIMIT,
+			expectedResponseHeaders: [][2]string{
+				{"RateLimit-Limit", "10"},
+				{"RateLimit-Remaining", "3"},
+				{"RateLimit-Reset", "58"},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		test.Run(tc.name, func(test *testing.T) {
+			for _, name := range tc.env {
+				test.Setenv(name, "true")
+			}
+			t := commonSetup(test)
+			defer t.controller.Finish()
+			service := t.setupBasicService()
+
+			// All descriptors name the same model, so the quota descriptors form one quota group.
+			descriptors := make([][][2]string, len(tc.descriptors))
+			for i := range tc.descriptors {
+				descriptors[i] = quotaGroupDescriptor("ns/be", "model-a", "rule-"+string(rune('0'+i)))
+			}
+			request := common.NewRateLimitRequest("domain", descriptors, 1)
+			request.QuotaMode = pb.QuotaMode_CHECK
+
+			limits := make([]*config.RateLimit, len(tc.descriptors))
+			statuses := make([]*pb.RateLimitResponse_DescriptorStatus, len(tc.descriptors))
+			for i, descriptor := range tc.descriptors {
+				limits[i] = config.NewRateLimit(descriptor.requestsPerUnit, pb.RateLimitResponse_RateLimit_MINUTE, t.statsManager.NewStats("key"), false, false, descriptor.quotaMode, "", nil, false)
+				statuses[i] = &pb.RateLimitResponse_DescriptorStatus{Code: descriptor.code, CurrentLimit: limits[i].Limit, LimitRemaining: descriptor.limitRemaining}
+				t.config.EXPECT().GetLimit(context.Background(), "domain", request.Descriptors[i]).Return(limits[i])
+			}
+			t.cache.EXPECT().DoLimit(context.Background(), request, limits).Return(statuses)
+
+			response, err := service.ShouldRateLimit(context.Background(), request)
+			t.assert.NoError(err)
+			t.assert.Equal(tc.expectedCode, response.OverallCode)
+			t.assert.Equal(pb.QuotaMode_CHECK, response.QuotaMode)
+			t.assert.Equal(tc.expectedResponseHeaders, headerPairs(response.ResponseHeadersToAdd))
+			t.assert.Equal(tc.expectedRequestHeaders, headerPairs(response.RequestHeadersToAdd))
+		})
+	}
+}
+
+func TestServiceQuotaModeCheckWithQuotaGroups(test *testing.T) {
+	test.Setenv("RESPONSE_DYNAMIC_METADATA", "true")
+
+	t := commonSetup(test)
+	defer t.controller.Finish()
+	service := t.setupBasicService()
+
+	request := common.NewRateLimitRequest("quota-domain", [][][2]string{
+		quotaGroupDescriptor("ns/be", "model-a", "rule-0"),
+		quotaGroupDescriptor("ns/be", "model-b", "rule-0"),
+	}, 1)
+	request.QuotaMode = pb.QuotaMode_CHECK
+
+	limits := []*config.RateLimit{
+		config.NewRateLimit(100, pb.RateLimitResponse_RateLimit_MINUTE, t.statsManager.NewStats("a"), false, false, true, "", nil, false),
+		config.NewRateLimit(250, pb.RateLimitResponse_RateLimit_MINUTE, t.statsManager.NewStats("b"), false, false, true, "", nil, false),
+	}
+	t.config.EXPECT().GetLimit(context.Background(), "quota-domain", request.Descriptors[0]).Return(limits[0])
+	t.config.EXPECT().GetLimit(context.Background(), "quota-domain", request.Descriptors[1]).Return(limits[1])
+	t.cache.EXPECT().DoLimit(context.Background(), request, limits).Return(
+		[]*pb.RateLimitResponse_DescriptorStatus{
+			// model-a cannot take the request, although it has budget left.
+			{Code: pb.RateLimitResponse_OVER_LIMIT, CurrentLimit: limits[0].Limit, LimitRemaining: 2},
+			{Code: pb.RateLimitResponse_OK, CurrentLimit: limits[1].Limit, LimitRemaining: 200},
+		})
+
+	response, err := service.ShouldRateLimit(context.Background(), request)
+	t.assert.NoError(err)
+
+	// model-b can take the request, so the overall code is OK and only model-b is advertised.
+	t.assert.Equal(pb.RateLimitResponse_OK, response.OverallCode)
+	t.assert.Equal(pb.QuotaMode_CHECK, response.QuotaMode)
+	t.assert.Equal([][2]string{
+		{"ns/be", "model-b"},
+	}, passedBackendsPairs(response.DynamicMetadata))
+}
