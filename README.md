@@ -84,6 +84,7 @@
   - [Calendar-aligned MONTH rate limits](#calendar-aligned-month-rate-limits)
   - [Configurable WEEK rate limit reset day](#configurable-week-rate-limit-reset-day)
   - [Calendar-aligned YEAR rate limits](#calendar-aligned-year-rate-limits)
+  - [Sliding window rate limits](#sliding-window-rate-limits)
 - [Memcache](#memcache)
 - [Custom headers](#custom-headers)
   - [RequestHeadersToAdd](#requestheaderstoadd)
@@ -308,6 +309,7 @@ descriptors:
        - name: (optional)
       unit: <see below: required>
       requests_per_unit: <see below: required>
+      algorithm: <see below: optional>
     shadow_mode: (optional)
     detailed_metric: (optional)
     value_to_metric: (optional)
@@ -327,11 +329,15 @@ effectively whitelisted. Otherwise, nested descriptors allow more complex matchi
 rate_limit:
   unit: <second, minute, hour, day>
   requests_per_unit: <uint>
+  algorithm: <fixed_window, sliding_window>
 ```
 
 The rate limit block specifies the actual rate limit that will be used when there is a match.
 Currently the service supports per second, minute, hour, and day limits. More types of limits may be added in the
 future based on user demand.
+
+`algorithm` is optional and selects how hits are counted, see [Sliding window rate limits](#sliding-window-rate-limits).
+Without it, the limit uses the algorithm set by `RATE_LIMIT_ALGORITHM`.
 
 ### Replaces
 
@@ -1683,6 +1689,58 @@ year that runs from April 1 to March 31. Unrecognised values cause the service t
 This is opt-in because it changes when existing `YEAR` limits reset. Enabling it, or changing the
 start month, on a running deployment moves the window boundary, so the current year's counters
 effectively reset when the new value takes effect.
+
+## Sliding window rate limits
+
+1. `RATE_LIMIT_ALGORITHM` : (default is "fixed_window")
+
+By default a limit counts hits in fixed windows aligned to its unit, and the count starts from
+zero in each window. A client can therefore send a full limit at the end of one window and
+another at the start of the next: up to twice the limit in a short time.
+
+With `sliding_window`, the hits of the previous window still count, weighted by the share of
+that window the sliding window still overlaps:
+
+```
+hits = hits in the current window + hits in the previous window * (1 - elapsed share of the current window)
+```
+
+For a limit of 10 per minute, 20 seconds into a minute that follows a minute with 9 hits,
+`9 * 40/60 = 6` hits are carried over and 4 more are let through. This approximates a true
+sliding window by assuming that the hits of the previous window were evenly spread, and needs
+one more counter read per limit.
+
+`RATE_LIMIT_ALGORITHM` sets the algorithm of all limits. A limit can override it with
+`algorithm: sliding_window` or `algorithm: fixed_window` in its
+[rate limit definition](#rate-limit-definition). `algorithm` is an enumeration so that other
+algorithms can be added later.
+
+Compared to a fixed window:
+
+- Hits that are rejected are not counted. They would otherwise count again in the next window,
+  and a client that keeps sending above the limit would never be let through. With Redis this
+  costs one more round trip for a rejected request. The hits of a `CONSUME` request are always
+  counted.
+- `DurationUntilReset` of an over limit response, and the TTL of the [local cache](#local-cache)
+  entry, is the earliest time at which one more hit can be let through, not the time until the
+  window ends. A request that is rejected for its `hits_addend` while a single hit still fits
+  does not put the key in the local cache.
+- Counters are kept for one more window, so that the next window can read them.
+- `second` limits always use a fixed window, since the service's clock has a resolution of one
+  second. Setting `algorithm: sliding_window` on a `second` limit is a configuration error.
+
+With Redis, the hits of a request are counted before the limit is checked, and taken back if
+the request is rejected. Until then, concurrent requests see them:
+
+- `DurationUntilReset` and the local cache TTL ignore the hits above what the limit can have
+  let through. They are too short when the counter really is that high: after `CONSUME`
+  requests, or after the limit was lowered or changed from a fixed window.
+- A request can be rejected, and the key put in the local cache, because of the hits of a
+  concurrent request with a larger `hits_addend` that is rejected too.
+
+The cache keys are the same for both algorithms, so the algorithm of a limit can be changed
+without losing its counters. While instances with different algorithms run side by side, for
+example during a rollout, the limit can behave as a fixed window.
 
 # Memcache
 
