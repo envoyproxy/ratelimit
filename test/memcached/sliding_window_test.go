@@ -92,3 +92,35 @@ func TestMemcachedSlidingWindowNegativeHits(t *testing.T) {
 	assert.Equal(pb.RateLimitResponse_OK, status.Code)
 	assert.Equal(uint32(2), status.LimitRemaining)
 }
+
+func TestMemcachedSlidingWindowQuotaModes(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	client := mock_memcached.NewMockClient(controller)
+	sm := mockstats.NewMockStatManager(stats.NewStore(stats.NewNullSink(), false))
+	cache := memcached.NewRateLimitCacheImpl(client, timeSource, nil, 0, nil, sm, 0.8, "", false, time.Thursday, 0)
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 3)
+	limits := []*config.RateLimit{config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("key_value"), false, false, false, "", nil, false)}
+	limits[0].Algorithm = config.AlgorithmSlidingWindow
+	keys := []string{"domain_key_value_1200", "domain_key_value_1140"}
+	timeSource.EXPECT().UnixNow().Return(int64(1230)).AnyTimes()
+
+	// CHECK counts the 5 carried hits and changes nothing: 5 + 3 leaves 2, 3 do not fit.
+	request.QuotaMode = pb.QuotaMode_CHECK
+	client.EXPECT().GetMulti(keys).Return(getMultiResult(map[string]int{keys[0]: 3, keys[1]: 10}), nil)
+	status := cache.DoLimit(context.Background(), request, limits)[0]
+	cache.Flush()
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, status.Code)
+	assert.Equal(uint32(2), status.LimitRemaining)
+
+	// CONSUME counts its hits even over the limit.
+	request.QuotaMode = pb.QuotaMode_CONSUME
+	client.EXPECT().GetMulti(keys).Return(getMultiResult(map[string]int{keys[0]: 3, keys[1]: 10}), nil)
+	client.EXPECT().Increment(keys[0], uint64(3)).Return(uint64(6), nil)
+	status = cache.DoLimit(context.Background(), request, limits)[0]
+	cache.Flush()
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, status.Code)
+}

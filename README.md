@@ -1719,9 +1719,12 @@ Compared to a fixed window:
 
 - Hits that are rejected are not counted. They would otherwise count again in the next window,
   and a client that keeps sending above the limit would never be let through. With Redis this
-  costs one more round trip for a rejected request.
+  costs one more round trip for a rejected request. The hits of a `CONSUME` request are always
+  counted.
 - `DurationUntilReset` of an over limit response, and the TTL of the [local cache](#local-cache)
   entry, is the time until one more hit is let through, not the time until the window ends.
+  A request that is rejected for its `hits_addend` while a single hit still fits does not put
+  the key in the local cache.
 - Counters are kept for one more window, so that the next window can read them.
 - `second` limits always use a fixed window, since the service's clock has a resolution of one
   second. Setting `algorithm: sliding_window` on a `second` limit is a configuration error.

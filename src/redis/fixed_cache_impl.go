@@ -111,8 +111,9 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	isOverLimitWithLocalCache := make([]bool, len(request.Descriptors))
 	results := make([]uint64, len(request.Descriptors))
 	currentCount := make([]uint64, len(request.Descriptors))
-	// Hits added per key, which a sliding window takes back if it rejects them.
+	// Hits added per key and the key's TTL: a sliding window takes back the hits it rejects.
 	increments := make([]uint64, len(request.Descriptors))
+	expirations := make([]int64, len(request.Descriptors))
 	var pipeline, perSecondPipeline, pipelineToGet, perSecondPipelineToGet Pipeline
 
 	overlimitIndexes := make([]bool, len(request.Descriptors))
@@ -213,6 +214,7 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 		if this.baseRateLimiter.ExpirationJitterMaxSeconds > 0 {
 			expirationSeconds += this.baseRateLimiter.JitterRand.Int63n(this.baseRateLimiter.ExpirationJitterMaxSeconds)
 		}
+		expirations[i] = expirationSeconds
 
 		if hitsAddends[i].IsNegative {
 			pipelineAppendDecrement(client, p, cacheKey.Key, hitsAddends[i].Value, &results[i], expirationSeconds)
@@ -246,6 +248,7 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 	responseDescriptorStatuses := make([]*pb.RateLimitResponse_DescriptorStatus,
 		len(request.Descriptors))
 	var rollbackPipeline Pipeline
+	var rolledBack uint64
 	for i, cacheKey := range cacheKeys {
 		if isCheck {
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForCheck(
@@ -263,7 +266,8 @@ func (this *fixedRateLimitCacheImpl) DoLimit(
 
 			// Rejected hits would count again in the next window. Never per second: main client.
 			if cacheKey.Sliding != nil && increments[i] > 0 && this.baseRateLimiter.IsOverLimitThresholdReached(limitInfo) {
-				rollbackPipeline = this.client.PipeAppend(rollbackPipeline, nil, "DECRBY", cacheKey.Key, increments[i])
+				// Floored, and a no-op on a missing key: a refund or the expiry may come before the rollback.
+				pipelineAppendDecrement(this.client, &rollbackPipeline, cacheKey.Key, increments[i], &rolledBack, expirations[i])
 			}
 
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatus(cacheKey.Key,

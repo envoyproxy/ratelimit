@@ -48,9 +48,10 @@ func TestSlidingWindowSecondsUntilRoom(t *testing.T) {
 	// 5 hits in the current window leave room once only 4 are carried.
 	assert.Equal(int64(31), slidingWindow(0, 10).SecondsUntilRoom(5))
 	assert.Equal(int64(11), slidingWindow(20, 10).SecondsUntilRoom(5))
-	// The current window alone is at the limit: no room before it ends.
-	assert.Equal(int64(60), slidingWindow(0, 10).SecondsUntilRoom(10))
-	assert.Equal(int64(15), slidingWindow(45, 0).SecondsUntilRoom(12))
+	// The current window alone is at the limit: no room before it ends, nor at the start of the
+	// next window, which carries the whole limit.
+	assert.Equal(int64(61), slidingWindow(0, 10).SecondsUntilRoom(10))
+	assert.Equal(int64(16), slidingWindow(45, 0).SecondsUntilRoom(12))
 	// Never less than a second.
 	assert.Equal(int64(1), slidingWindow(60, 0).SecondsUntilRoom(10))
 
@@ -64,6 +65,13 @@ func TestSlidingWindowSecondsUntilRoom(t *testing.T) {
 			assert.LessOrEqual(current+slidingWindow(elapsed+untilRoom, 10).Carried()+1, uint64(10))
 			assert.Greater(current+slidingWindow(elapsed+untilRoom-1, 10).Carried()+1, uint64(10))
 		}
+	}
+
+	// The same holds across the boundary, when the current window becomes the previous one.
+	for elapsed := int64(0); elapsed < 60; elapsed++ {
+		untilRoom := slidingWindow(elapsed, 0).SecondsUntilRoom(10)
+		assert.LessOrEqual(slidingWindow(elapsed+untilRoom-60, 10).Carried()+1, uint64(10))
+		assert.Greater(slidingWindow(elapsed+untilRoom-61, 10).Carried()+1, uint64(10))
 	}
 }
 
@@ -194,6 +202,19 @@ func TestGetResponseStatusSlidingWindow(t *testing.T) {
 	responseStatus = baseRateLimit.GetResponseDescriptorStatus("key", limitInfo, true, 1)
 	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, responseStatus.GetCode())
 	assert.Equal(int64(1), responseStatus.GetDurationUntilReset().GetSeconds())
+
+	// A rejected addend is taken back in full. While a single hit still fits, the key is not
+	// over the limit in the local cache.
+	limitInfo = limiter.NewRateLimitInfoForCacheKey(limit, limiter.CacheKey{Key: "addend", Sliding: slidingWindow(30, 0)}, 5, 11)
+	responseStatus = baseRateLimit.GetResponseDescriptorStatus("addend", limitInfo, false, 6)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, responseStatus.GetCode())
+	assert.False(baseRateLimit.IsOverLimitWithLocalCache("addend"))
+	// With no room for a single hit, it is.
+	limitInfo = limiter.NewRateLimitInfoForCacheKey(limit, limiter.CacheKey{Key: "addend", Sliding: slidingWindow(30, 0)}, 10, 16)
+	responseStatus = baseRateLimit.GetResponseDescriptorStatus("addend", limitInfo, false, 6)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, responseStatus.GetCode())
+	assert.Equal(int64(31), responseStatus.GetDurationUntilReset().GetSeconds())
+	assert.True(baseRateLimit.IsOverLimitWithLocalCache("addend"))
 
 	// A fixed window keeps reporting the end of the window.
 	limit.Algorithm = config.AlgorithmFixedWindow

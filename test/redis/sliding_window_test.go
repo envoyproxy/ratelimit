@@ -23,11 +23,27 @@ type fakeTimeSource struct{ now int64 }
 
 func (this *fakeTimeSource) UnixNow() int64 { return this.now }
 
+// hookedClient lets a test change Redis between the round trips of one request.
+type hookedClient struct {
+	redis.Client
+	pipelines    int
+	beforePipeDo func(pipelines int)
+}
+
+func (this *hookedClient) PipeDo(ctx context.Context, pipeline redis.Pipeline) error {
+	this.pipelines++
+	if this.beforePipeDo != nil {
+		this.beforePipeDo(this.pipelines)
+	}
+	return this.Client.PipeDo(ctx, pipeline)
+}
+
 // slidingWindowTest runs a cache against a real Redis protocol server, with a
 // clock the test controls. Windows of a MINUTE limit start at multiples of 60.
 type slidingWindowTest struct {
 	t          *testing.T
 	srv        *miniredis.Miniredis
+	client     *hookedClient
 	timeSource *fakeTimeSource
 	cache      limiter.RateLimitCache
 	limit      *config.RateLimit
@@ -38,13 +54,13 @@ func newSlidingWindowTest(t *testing.T, localCache *freecache.Cache, stopCacheKe
 	t.Cleanup(srv.Close)
 	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
 	sm := stats.NewMockStatManager(statsStore)
-	client := redis.NewClientImpl(context.Background(), statsStore, false, "", "tcp", "single", srv.Addr(), 1, 0, 0, nil, false, nil, 10*time.Second, "", "", time.Second, 30*time.Second, 0, false)
+	client := &hookedClient{Client: redis.NewClientImpl(context.Background(), statsStore, false, "", "tcp", "single", srv.Addr(), 1, 0, 0, nil, false, nil, 10*time.Second, "", "", time.Second, 30*time.Second, 0, false)}
 	t.Cleanup(func() { client.Close() })
 	timeSource := &fakeTimeSource{now: 1200}
 	limit := config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_MINUTE, sm.NewStats("key_value"), false, false, false, "", nil, false)
 	limit.Algorithm = config.AlgorithmSlidingWindow
 	return &slidingWindowTest{
-		t: t, srv: srv, timeSource: timeSource, limit: limit,
+		t: t, srv: srv, client: client, timeSource: timeSource, limit: limit,
 		cache: redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, localCache, 0.8, "", sm,
 			stopCacheKeyIncrementWhenOverlimit, false, time.Thursday, 0, opts...),
 	}
@@ -163,6 +179,51 @@ func TestSlidingWindowRejectedHitsAreNotCounted(t *testing.T) {
 	assert.Equal("5", test.counter("domain_key_value_1320"))
 }
 
+func TestSlidingWindowRollbackIsFloored(t *testing.T) {
+	assert := assert.New(t)
+	test := newSlidingWindowTest(t, nil, false)
+	test.timeSource.now = 1230
+
+	// A refund empties the counter between a rejected increment and its rollback.
+	test.srv.Set("domain_key_value_1200", "9")
+	test.client.beforePipeDo = func(pipelines int) {
+		if pipelines == 2 {
+			test.srv.Set("domain_key_value_1200", "0")
+		}
+	}
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, test.hit(2).Code)
+	assert.Equal(2, test.client.pipelines)
+	assert.Equal("0", test.counter("domain_key_value_1200"))
+
+	// A counter that is gone by the time of the rollback is not created again.
+	test.srv.Set("domain_key_value_1200", "9")
+	test.client.beforePipeDo = func(pipelines int) {
+		if pipelines == 4 {
+			test.srv.Del("domain_key_value_1200")
+		}
+	}
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, test.hit(2).Code)
+	assert.Equal(4, test.client.pipelines)
+	assert.False(test.srv.Exists("domain_key_value_1200"))
+}
+
+func TestSlidingWindowFullWindowReset(t *testing.T) {
+	assert := assert.New(t)
+	test := newSlidingWindowTest(t, nil, false)
+
+	// The window alone is at the limit, and the next window carries all of it at its start.
+	test.timeSource.now = 1230
+	assert.Equal(10, test.admitted(10))
+	status := test.hit(1)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, status.Code)
+	assert.Equal(int64(31), status.DurationUntilReset.Seconds)
+
+	test.timeSource.now = 1260
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, test.hit(1).Code)
+	test.timeSource.now = 1261
+	assert.Equal(pb.RateLimitResponse_OK, test.hit(1).Code)
+}
+
 func TestSlidingWindowResponse(t *testing.T) {
 	assert := assert.New(t)
 	test := newSlidingWindowTest(t, nil, false)
@@ -225,6 +286,51 @@ func TestSlidingWindowLocalCache(t *testing.T) {
 	assert.Equal(int64(13), status.DurationUntilReset.Seconds)
 	assert.Equal(uint64(1), test.limit.Stats.OverLimitWithLocalCache.Value())
 	assert.Equal("7", test.counter("domain_key_value_1200"))
+}
+
+func TestSlidingWindowLocalCacheRejectedAddend(t *testing.T) {
+	assert := assert.New(t)
+	localCache := freecache.NewCache(100)
+	test := newSlidingWindowTest(t, localCache, false)
+	test.srv.Set("domain_key_value_1200", "5")
+
+	// The rejected addend is taken back, so the limit still has room for smaller requests.
+	test.timeSource.now = 1230
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, test.hit(6).Code)
+	_, err := localCache.Get([]byte("domain_key_value_1200"))
+	assert.Equal(freecache.ErrNotFound, err)
+	assert.Equal(pb.RateLimitResponse_OK, test.hit(5).Code)
+
+	// With no room for a single hit, the key is over the limit in the local cache.
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, test.hit(6).Code)
+	ttl, err := localCache.TTL([]byte("domain_key_value_1200"))
+	assert.NoError(err)
+	assert.Equal(uint32(31), ttl)
+}
+
+func TestSlidingWindowQuotaModes(t *testing.T) {
+	assert := assert.New(t)
+	test := newSlidingWindowTest(t, nil, false)
+	test.srv.Set("domain_key_value_1140", "10")
+	test.srv.Set("domain_key_value_1200", "3")
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 3)
+	doLimit := func(quotaMode pb.QuotaMode) *pb.RateLimitResponse_DescriptorStatus {
+		request.QuotaMode = quotaMode
+		return test.cache.DoLimit(context.Background(), request, []*config.RateLimit{test.limit})[0]
+	}
+
+	// CHECK counts the 5 carried hits and changes nothing: 5 + 3 leaves 2, 3 do not fit.
+	test.timeSource.now = 1230
+	status := doLimit(pb.QuotaMode_CHECK)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, status.Code)
+	assert.Equal(uint32(2), status.LimitRemaining)
+	assert.Equal("3", test.counter("domain_key_value_1200"))
+
+	// CONSUME counts its hits even over the limit: they are not taken back.
+	status = doLimit(pb.QuotaMode_CONSUME)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, status.Code)
+	assert.Equal("6", test.counter("domain_key_value_1200"))
+	assert.Equal(90*time.Second, test.srv.TTL("domain_key_value_1200"))
 }
 
 func TestSlidingWindowShadowMode(t *testing.T) {

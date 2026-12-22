@@ -30,10 +30,11 @@ func (w *SlidingWindow) Carried() uint64 {
 	return w.carried(w.Elapsed)
 }
 
-// SecondsUntilRoom returns the seconds until one more hit fits, capped at the window's end.
+// SecondsUntilRoom returns the seconds until one more hit fits.
 func (w *SlidingWindow) SecondsUntilRoom(current uint64) int64 {
 	if current >= w.Limit {
-		return max(w.Length-w.Elapsed, 1)
+		// The next window carries the whole limit at its start, and one hit less a second later.
+		return max(w.Length-w.Elapsed, 0) + 1
 	}
 	// carried() never grows with elapsed: binary search the first second with room.
 	room := w.Limit - current - 1

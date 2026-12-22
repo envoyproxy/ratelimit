@@ -191,7 +191,8 @@ func (this *BaseRateLimiter) GetResponseDescriptorStatus(key string, limitInfo *
 				responseDescriptorStatus.DurationUntilReset = &durationpb.Duration{Seconds: secondsUntilRoom}
 			}
 
-			if this.localCache != nil {
+			// A sliding window takes the rejected hits back, so the key is over the limit only if no single hit fits.
+			if this.localCache != nil && (limitInfo.slidingWindow == nil || limitInfo.limitBeforeIncrease >= limitInfo.overLimitThreshold) {
 				// Set the TTL of the local_cache to be the entire duration.
 				// Since the cache_key gets changed once the time crosses over current time slot, the over-the-limit
 				// cache keys in local_cache lose effectiveness.
