@@ -40,6 +40,7 @@ import (
 
 	pb "github.com/envoyproxy/go-control-plane/envoy/service/ratelimit/v3"
 
+	"github.com/envoyproxy/ratelimit/src/assert"
 	"github.com/envoyproxy/ratelimit/src/config"
 	"github.com/envoyproxy/ratelimit/src/limiter"
 	"github.com/envoyproxy/ratelimit/src/settings"
@@ -71,6 +72,9 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 ) []*pb.RateLimitResponse_DescriptorStatus {
 	logger.Debugf("starting cache lookup")
 
+	isCheck := request.QuotaMode == pb.QuotaMode_CHECK
+	isConsume := request.QuotaMode == pb.QuotaMode_CONSUME
+
 	// request.HitsAddend could be 0 (default value) if not specified by the caller in the Ratelimit request.
 	hitsAddends := utils.GetHitsAddends(request)
 
@@ -82,12 +86,15 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 	keysToGet := make([]string, 0, len(request.Descriptors))
 
 	for i, cacheKey := range cacheKeys {
+		if isCheck {
+			assert.Assert(!hitsAddends[i].IsNegative)
+		}
 		if cacheKey.Key == "" {
 			continue
 		}
 
-		// Negative hits skip the over-limit check — they always proceed.
-		if hitsAddends[i].IsNegative {
+		// Negative hits and CONSUME skip the over-limit check so updates always execute.
+		if hitsAddends[i].IsNegative || isConsume {
 			keysToGet = append(keysToGet, cacheKey.Key)
 			if cacheKey.Sliding != nil {
 				keysToGet = append(keysToGet, cacheKey.Sliding.PreviousKey)
@@ -154,7 +161,10 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 			cacheKey.Sliding.PreviousHits = counter(cacheKey.Sliding.PreviousKey)
 		}
 
-		if hitsAddends[i].IsNegative {
+		if isCheck {
+			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForCheck(
+				cacheKey.Key, limits[i], limitBeforeIncrease+cacheKey.Sliding.Carried(), hitsAddends[i].Value, isOverLimitWithLocalCache[i])
+		} else if hitsAddends[i].IsNegative {
 			// Predict the post-decrement value (guard against uint64 underflow).
 			var limitAfterDecrease uint64
 			if limitBeforeIncrease > hitsAddends[i].Value {
@@ -171,16 +181,18 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatus(cacheKey.Key,
 				limitInfo, isOverLimitWithLocalCache[i], hitsAddends[i].Value)
-			if cacheKey.Sliding != nil && this.baseRateLimiter.IsOverLimitThresholdReached(limitInfo) {
+			if cacheKey.Sliding != nil && !isConsume && this.baseRateLimiter.IsOverLimitThresholdReached(limitInfo) {
 				skipIncrease[i] = true
 			}
 		}
 	}
 
-	this.waitGroup.Add(1)
-	runAsync(func() { this.increaseAsync(cacheKeys, skipIncrease, limits, hitsAddends) })
-	if AutoFlushForIntegrationTests {
-		this.Flush()
+	if !isCheck {
+		this.waitGroup.Add(1)
+		runAsync(func() { this.increaseAsync(cacheKeys, skipIncrease, limits, hitsAddends, isConsume) })
+		if AutoFlushForIntegrationTests {
+			this.Flush()
+		}
 	}
 
 	return responseDescriptorStatuses
@@ -203,11 +215,11 @@ func (this *rateLimitMemcacheImpl) memcacheExpiration(expirationSeconds int64) i
 }
 
 func (this *rateLimitMemcacheImpl) increaseAsync(cacheKeys []limiter.CacheKey, skipIncrease []bool,
-	limits []*config.RateLimit, hitsAddends []utils.HitsAddend,
+	limits []*config.RateLimit, hitsAddends []utils.HitsAddend, skipZeroHits bool,
 ) {
 	defer this.waitGroup.Done()
 	for i, cacheKey := range cacheKeys {
-		if cacheKey.Key == "" || skipIncrease[i] {
+		if cacheKey.Key == "" || skipIncrease[i] || (skipZeroHits && hitsAddends[i].Value == 0) {
 			continue
 		}
 

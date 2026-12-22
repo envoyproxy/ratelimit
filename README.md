@@ -65,6 +65,7 @@
 - [Local Cache](#local-cache)
 - [Redis](#redis)
   - [Redis type](#redis-type)
+  - [Valkey](#valkey)
   - [Connection Pool Settings](#connection-pool-settings)
     - [Pool Size](#pool-size)
     - [Connection Timeout](#connection-timeout)
@@ -79,6 +80,7 @@
   - [Redis failover and unresponsive Redis](#redis-failover-and-unresponsive-redis)
   - [Credentials that expire or rotate](#credentials-that-expire-or-rotate)
     - [AWS ElastiCache IAM authentication](#aws-elasticache-iam-authentication)
+    - [GCP Memorystore IAM authentication](#gcp-memorystore-iam-authentication)
   - [Calendar-aligned MONTH rate limits](#calendar-aligned-month-rate-limits)
   - [Configurable WEEK rate limit reset day](#configurable-week-rate-limit-reset-day)
   - [Calendar-aligned YEAR rate limits](#calendar-aligned-year-rate-limits)
@@ -176,6 +178,11 @@ Support for [v2 rls proto](https://github.com/envoyproxy/data-plane-api/blob/mas
 - To compile and run tests:
   ```bash
   make tests
+  ```
+- To run the full integration suite in a container, which is what CI does. The second target runs the same suite with Valkey serving the Redis protocol instead of Redis:
+  ```bash
+  make docker_tests
+  make docker_tests_valkey
   ```
 - To run the server locally using some sensible default settings you can do this (this will setup the server to read the configuration files from the path you specify):
   ```bash
@@ -1111,6 +1118,7 @@ Each Redis client reports under `ratelimit.redis_pool` (and `ratelimit.redis_per
 cx_active               # open connections (gauge)
 cx_total                # connections opened
 cx_connect_error        # failed connection attempts
+cx_connect_time         # time to open a connection, including TLS and AUTH, in milliseconds (timer)
 cx_local_close          # connections closed
 cx_local_close_error    # connections closed after an error (I/O timeout, reset, ...)
 cmd_inflight            # Redis commands (pipelines) in flight, including those whose caller gave up (gauge)
@@ -1373,6 +1381,7 @@ As well Ratelimit supports TLS connections and authentication. These can be conf
 1. `REDIS_AUTH` & `REDIS_PERSECOND_AUTH`: set to `"password"` to enable password-only authentication to the Redis master/replica nodes.
 1. `REDIS_AUTH` & `REDIS_PERSECOND_AUTH`: set to `"username:password"` to enable username-password authentication to the Redis master/replica nodes.
 1. `REDIS_AUTH_FILE` & `REDIS_PERSECOND_AUTH_FILE`: set to the path of a file holding `"password"` or `"username:password"`. The file is re-read on every connection attempt, so a credential that expires or rotates keeps working. Mutually exclusive with `REDIS_AUTH`/`REDIS_PERSECOND_AUTH`. See [Credentials that expire or rotate](#credentials-that-expire-or-rotate).
+1. `REDIS_AWS_IAM_AUTH` & `REDIS_GCP_IAM_AUTH` (and their `REDIS_PERSECOND_` twins): set to `"true"` to authenticate to AWS ElastiCache or GCP Memorystore with short-lived IAM tokens. See [Credentials that expire or rotate](#credentials-that-expire-or-rotate).
 1. `REDIS_SENTINEL_AUTH` & `REDIS_PERSECOND_SENTINEL_AUTH`: set to `"password"` or `"username:password"` to enable authentication to Redis Sentinel nodes. This is separate from `REDIS_AUTH`/`REDIS_PERSECOND_AUTH` which authenticate to the Redis master/replica nodes. Only used when `REDIS_TYPE` or `REDIS_PERSECOND_TYPE` is set to `"sentinel"`. If not set, no authentication will be attempted when connecting to Sentinel nodes.
 1. `CACHE_KEY_PREFIX`: a string to prepend to all cache keys
 
@@ -1395,6 +1404,26 @@ The deployment type can be specified with the `REDIS_TYPE` / `REDIS_PERSECOND_TY
 1. "single": Depending on the socket type defined, either a single hostname:port pair or a unix domain socket reference.
 1. "sentinel": A comma separated list with the first string as the master name of the sentinel cluster followed by hostname:port pairs. The list size should be >= 2. The first item is the name of the master and the rest are the sentinels.
 1. "cluster": A comma separated list of hostname:port pairs with all the nodes in the cluster.
+
+## Valkey
+
+Ratelimit reaches its caching layer over the Redis protocol, using [radix](https://github.com/mediocregopher/radix). Valkey serves that protocol, so it can be used in place of Redis without any configuration change: point `REDIS_URL` at the Valkey endpoint and leave the rest of the settings above as they are. There is no separate Valkey socket type, URL variable, or client.
+
+Redis and Valkey have developed independently since Redis 7.2, so this is asserted rather than assumed. `make tests_with_valkey` runs the same integration suite as `make tests_with_redis` with `valkey-server` in place of `redis-server`, and CI runs both (`build` and `build-valkey`) on every pull request; see the CI log for the exact Valkey version under test, since the Debian package it installs moves independently of this document. Each run also checks that the server actually listening on the store's port self-reports as the store that run selected, and fails before testing if it does not.
+
+What the Valkey run covers, because the integration suite exercises it against both stores identically:
+
+- The single, sentinel, and cluster deployment types described above
+- The stunnel-fronted TLS paths
+- Password authentication (`REDIS_AUTH`)
+- The negative-hits `EVAL` path and the stop-increment-when-over-limit `GET` path
+
+What it does not cover:
+
+- AWS ElastiCache IAM authentication (ElastiCache-specific; there is no equivalent for Valkey)
+- Any Valkey major version other than the one Debian trixie packages, since the integration image installs from Debian's `apt` repository rather than a third-party source
+
+Redis remains the default everywhere: in `docker-compose.yml`, in the examples, and in `make tests_with_redis`.
 
 ## Connection Pool Settings
 
@@ -1584,6 +1613,33 @@ ElastiCache force-closes IAM-authenticated connections after 12 hours. Ratelimit
 same way it handles any dropped connection: the pool discards it and reconnects, authenticating
 with a fresh token. Nothing needs to be configured for it, and no restart is involved.
 
+### GCP Memorystore IAM authentication
+
+1. `REDIS_GCP_IAM_AUTH` : (default is "false")
+1. `REDIS_PERSECOND_GCP_IAM_AUTH` : the same, for the per-second client
+
+Setting `REDIS_GCP_IAM_AUTH` to `"true"` authenticates to
+[Memorystore for Valkey](https://cloud.google.com/memorystore/docs/valkey/about-iam-auth) with
+IAM instead of a password. The password becomes a Google access
+token, sent with no username, which Memorystore accepts as the default user. Ratelimit gets the
+token through Google's Application Default Credentials, so nothing is configured here: GKE Workload
+Identity, a VM's attached service account, or `GOOGLE_APPLICATION_CREDENTIALS` all work. Ratelimit
+fails at startup if it finds no credentials at all. Credentials that are found but cannot get a
+token, or that Memorystore rejects, show up as connection errors instead.
+
+On the GCP side the instance needs IAM authentication enabled, and the principal ratelimit runs as
+needs `memorystore.instances.connect`, which `roles/memorystore.dbConnectionUser` grants. Memorystore
+does not require in-transit encryption for IAM authentication, but without it the token is sent in
+the clear, so `REDIS_TLS` should be `"true"` as well.
+
+Access tokens are valid for an hour. Ratelimit shares one token across the pool. When the token
+comes from the metadata server (GKE or a Compute Engine VM), ratelimit fetches a new one 3 minutes
+45 seconds before it expires; with a credentials file, Google's library refreshes it ten seconds
+before expiry instead. Memorystore only checks the token when a connection
+authenticates, so connections that are already open keep working after it expires.
+Memorystore also throttles new IAM-authenticated connections, so restarting many replicas at once
+can briefly fail some connection attempts.
+
 ## Calendar-aligned MONTH rate limits
 
 1. `USE_CALENDAR_MONTH_RATE_LIMIT` : (default is "false")
@@ -1772,6 +1828,13 @@ The following variables can be set to enable mTLS on the Ratelimit service.
 
 1. `GRPC_CLIENT_TLS_CACERT` - Path to the file containing the client CA certificate.
 1. `GRPC_CLIENT_TLS_SAN` - (Optional) DNS Name to validate from the client cert during mTLS auth
+
+Ratelimit uses [goruntime](https://github.com/lyft/goruntime) to watch the client CA certificate and will hot reload it on changes. New connections are verified against the reloaded CA, while established connections are kept.
+
+Notes on the client CA reload:
+
+1. The reloaded CA replaces the previous one immediately, so new connections with client certs signed only by the previous CA are rejected from then on. To rotate the client CA without disruption, first update `GRPC_CLIENT_TLS_CACERT` to a bundle containing both the old and the new CA, then rotate the client certs, and finally remove the old CA from the bundle.
+1. The whole directory containing `GRPC_CLIENT_TLS_CACERT` is watched and read on every change, so place the CA file in a dedicated directory (e.g. a mounted Kubernetes Secret) rather than a shared one such as `/etc/ssl/certs`.
 
 In the envoy config use, add the `transport_socket` section to the ratelimit service cluster config
 
