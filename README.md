@@ -1722,12 +1722,21 @@ Compared to a fixed window:
   costs one more round trip for a rejected request. The hits of a `CONSUME` request are always
   counted.
 - `DurationUntilReset` of an over limit response, and the TTL of the [local cache](#local-cache)
-  entry, is the time until one more hit is let through, not the time until the window ends.
-  A request that is rejected for its `hits_addend` while a single hit still fits does not put
-  the key in the local cache.
+  entry, is the earliest time at which one more hit can be let through, not the time until the
+  window ends. A request that is rejected for its `hits_addend` while a single hit still fits
+  does not put the key in the local cache.
 - Counters are kept for one more window, so that the next window can read them.
 - `second` limits always use a fixed window, since the service's clock has a resolution of one
   second. Setting `algorithm: sliding_window` on a `second` limit is a configuration error.
+
+With Redis, the hits of a request are counted before the limit is checked, and taken back if
+the request is rejected. Until then, concurrent requests see them:
+
+- `DurationUntilReset` and the local cache TTL ignore the hits above what the limit can have
+  let through. They are too short when the counter really is that high: after `CONSUME`
+  requests, or after the limit was lowered or changed from a fixed window.
+- A request can be rejected, and the key put in the local cache, because of the hits of a
+  concurrent request with a larger `hits_addend` that is rejected too.
 
 The cache keys are the same for both algorithms, so the algorithm of a limit can be changed
 without losing its counters. While instances with different algorithms run side by side, for

@@ -266,26 +266,47 @@ func TestSlidingWindowLocalCache(t *testing.T) {
 	assert := assert.New(t)
 	localCache := freecache.NewCache(100)
 	test := newSlidingWindowTest(t, localCache, false)
-	test.srv.Set("domain_key_value_1140", "10")
-	test.srv.Set("domain_key_value_1200", "7")
+	test.srv.Set("domain_key_value_1140", "3")
+	test.srv.Set("domain_key_value_1200", "9")
 
+	// 1 of the previous window's 3 hits is carried, until second 41 of the window.
 	test.timeSource.now = 1230
 	status := test.hit(1)
 	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, status.Code)
-	assert.Equal(int64(13), status.DurationUntilReset.Seconds)
+	assert.Equal(int64(11), status.DurationUntilReset.Seconds)
 
 	// The key is over the limit in the local cache only until the limit has room again.
 	ttl, err := localCache.TTL([]byte("domain_key_value_1200"))
 	assert.NoError(err)
-	assert.Equal(uint32(13), ttl)
+	assert.Equal(uint32(11), ttl)
 
 	// While it is, Redis is not asked.
 	test.srv.Set("domain_key_value_1140", "0")
 	status = test.hit(1)
 	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, status.Code)
-	assert.Equal(int64(13), status.DurationUntilReset.Seconds)
+	assert.Equal(int64(11), status.DurationUntilReset.Seconds)
 	assert.Equal(uint64(1), test.limit.Stats.OverLimitWithLocalCache.Value())
-	assert.Equal("7", test.counter("domain_key_value_1200"))
+	assert.Equal("9", test.counter("domain_key_value_1200"))
+}
+
+func TestSlidingWindowLocalCacheConcurrentRejectedHits(t *testing.T) {
+	assert := assert.New(t)
+	localCache := freecache.NewCache(100)
+	test := newSlidingWindowTest(t, localCache, false)
+	test.srv.Set("domain_key_value_1200", "10")
+
+	// The counter holds the rejected hits of 9 concurrent requests, which then take them back.
+	test.timeSource.now = 1260
+	test.srv.Set("domain_key_value_1260", "9")
+	status := test.hit(1)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, status.Code)
+	test.srv.Set("domain_key_value_1260", "0")
+
+	// They do not keep the key over the limit: one carried hit slides out a second later.
+	assert.Equal(int64(1), status.DurationUntilReset.Seconds)
+	ttl, err := localCache.TTL([]byte("domain_key_value_1260"))
+	assert.NoError(err)
+	assert.Equal(uint32(1), ttl)
 }
 
 func TestSlidingWindowLocalCacheRejectedAddend(t *testing.T) {

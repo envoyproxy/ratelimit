@@ -187,7 +187,9 @@ func (this *BaseRateLimiter) GetResponseDescriptorStatus(key string, limitInfo *
 			// A sliding window has room again before the window ends.
 			var secondsUntilRoom int64
 			if limitInfo.slidingWindow != nil {
-				secondsUntilRoom = limitInfo.slidingWindow.SecondsUntilRoom(limitInfo.windowHits)
+				// Hits above the limit less the carried hits were not let through: concurrent requests take them back.
+				admitted := min(limitInfo.windowHits, limitInfo.slidingWindow.Limit-limitInfo.slidingWindow.Carried())
+				secondsUntilRoom = limitInfo.slidingWindow.SecondsUntilRoom(admitted)
 				responseDescriptorStatus.DurationUntilReset = &durationpb.Duration{Seconds: secondsUntilRoom}
 			}
 

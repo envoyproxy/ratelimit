@@ -203,6 +203,16 @@ func TestGetResponseStatusSlidingWindow(t *testing.T) {
 	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, responseStatus.GetCode())
 	assert.Equal(int64(1), responseStatus.GetDurationUntilReset().GetSeconds())
 
+	// Hits that cannot have been let through are rejected hits of concurrent requests, which
+	// take them back: at the start of the window all 10 hits are carried, and one slides out.
+	limitInfo = limiter.NewRateLimitInfoForCacheKey(limit, limiter.CacheKey{Key: "concurrent", Sliding: slidingWindow(0, 10)}, 9, 10)
+	responseStatus = baseRateLimit.GetResponseDescriptorStatus("concurrent", limitInfo, false, 1)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, responseStatus.GetCode())
+	assert.Equal(int64(1), responseStatus.GetDurationUntilReset().GetSeconds())
+	ttl, err = localCache.TTL([]byte("concurrent"))
+	assert.NoError(err)
+	assert.Equal(uint32(1), ttl)
+
 	// A rejected addend is taken back in full. While a single hit still fits, the key is not
 	// over the limit in the local cache.
 	limitInfo = limiter.NewRateLimitInfoForCacheKey(limit, limiter.CacheKey{Key: "addend", Sliding: slidingWindow(30, 0)}, 5, 11)
