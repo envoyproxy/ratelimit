@@ -1299,3 +1299,289 @@ func TestRedisQuotaModeCheckEdgeCases(t *testing.T) {
 	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
 	assert.Equal(uint32(7), result[2].LimitRemaining)
 }
+
+func TestZeroLimitSkipsRedis(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	// No calls to redis are expected.
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	localCache := freecache.NewCache(100)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, localCache, 0.8, "", sm, false, false, time.Thursday, 0)
+
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 1)
+	limits := []*config.RateLimit{
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key_value"), false, false, false, "", nil, false),
+	}
+
+	for i := uint64(1); i <= 2; i++ {
+		assert.Equal(
+			[]*pb.RateLimitResponse_DescriptorStatus{
+				{Code: pb.RateLimitResponse_OVER_LIMIT, CurrentLimit: limits[0].Limit, LimitRemaining: 0, DurationUntilReset: utils.CalculateReset(&limits[0].Limit.Unit, timeSource, false, time.Thursday, 0)},
+			},
+			cache.DoLimit(context.Background(), request, limits),
+		)
+		assert.Equal(i, limits[0].Stats.TotalHits.Value())
+		assert.Equal(i, limits[0].Stats.OverLimit.Value())
+		assert.Equal(uint64(0), limits[0].Stats.OverLimitWithLocalCache.Value())
+		assert.Equal(uint64(0), limits[0].Stats.NearLimit.Value())
+		assert.Equal(uint64(0), limits[0].Stats.WithinLimit.Value())
+	}
+	assert.Equal(int64(0), localCache.EntryCount())
+}
+
+func TestZeroLimitShadowModeSkipsRedis(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, false, false, time.Thursday, 0)
+
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 3)
+	limits := []*config.RateLimit{
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key_value"), false, true, false, "", nil, false),
+	}
+
+	assert.Equal(
+		[]*pb.RateLimitResponse_DescriptorStatus{
+			{Code: pb.RateLimitResponse_OK, CurrentLimit: limits[0].Limit, LimitRemaining: 0, DurationUntilReset: utils.CalculateReset(&limits[0].Limit.Unit, timeSource, false, time.Thursday, 0)},
+		},
+		cache.DoLimit(context.Background(), request, limits),
+	)
+	assert.Equal(uint64(3), limits[0].Stats.TotalHits.Value())
+	assert.Equal(uint64(3), limits[0].Stats.OverLimit.Value())
+	assert.Equal(uint64(3), limits[0].Stats.ShadowMode.Value())
+}
+
+func TestZeroLimitWithOtherDescriptor(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, false, false, time.Thursday, 0)
+
+	// Only the key with a non-zero limit is sent to redis.
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "INCRBY", "domain_key4_value4_997200", uint64(1)).SetArg(1, uint64(5)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "EXPIRE", "domain_key4_value4_997200", int64(3600)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeDo(gomock.Any(), gomock.Any()).Return(nil)
+
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key4", "value4"}}, {{"key5", "value5"}}}, 1)
+	limits := []*config.RateLimit{
+		config.NewRateLimit(15, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key4_value4"), false, false, false, "", nil, false),
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key5_value5"), false, false, false, "", nil, false),
+	}
+
+	assert.Equal(
+		[]*pb.RateLimitResponse_DescriptorStatus{
+			{Code: pb.RateLimitResponse_OK, CurrentLimit: limits[0].Limit, LimitRemaining: 10, DurationUntilReset: utils.CalculateReset(&limits[0].Limit.Unit, timeSource, false, time.Thursday, 0)},
+			{Code: pb.RateLimitResponse_OVER_LIMIT, CurrentLimit: limits[1].Limit, LimitRemaining: 0, DurationUntilReset: utils.CalculateReset(&limits[1].Limit.Unit, timeSource, false, time.Thursday, 0)},
+		},
+		cache.DoLimit(context.Background(), request, limits),
+	)
+	assert.Equal(uint64(1), limits[0].Stats.WithinLimit.Value())
+	assert.Equal(uint64(1), limits[1].Stats.TotalHits.Value())
+	assert.Equal(uint64(1), limits[1].Stats.OverLimit.Value())
+}
+
+func TestZeroLimitWithStopCacheKeyIncrementWhenOverlimit(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, true, false, time.Thursday, 0)
+
+	// key5 has a limit of 0. key4 is near limit and gets incremented, key6 is not.
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_key4_value4_997200").SetArg(1, uint64(3)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "GET", "domain_key6_value6_997200").SetArg(1, uint64(4)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "INCRBY", "domain_key4_value4_997200", uint64(1)).SetArg(1, uint64(4)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "EXPIRE", "domain_key4_value4_997200", int64(3600)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "INCRBY", "domain_key6_value6_997200", uint64(0)).SetArg(1, uint64(4)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "EXPIRE", "domain_key6_value6_997200", int64(3600)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeDo(gomock.Any(), gomock.Any()).Return(nil).Times(2)
+
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key4", "value4"}}, {{"key5", "value5"}}, {{"key6", "value6"}}}, 1)
+	limits := []*config.RateLimit{
+		config.NewRateLimit(3, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key4_value4"), false, false, false, "", nil, false),
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key5_value5"), false, false, false, "", nil, false),
+		config.NewRateLimit(15, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key6_value6"), false, false, false, "", nil, false),
+	}
+
+	assert.Equal(
+		[]*pb.RateLimitResponse_DescriptorStatus{
+			{Code: pb.RateLimitResponse_OVER_LIMIT, CurrentLimit: limits[0].Limit, LimitRemaining: 0, DurationUntilReset: utils.CalculateReset(&limits[0].Limit.Unit, timeSource, false, time.Thursday, 0)},
+			{Code: pb.RateLimitResponse_OVER_LIMIT, CurrentLimit: limits[1].Limit, LimitRemaining: 0, DurationUntilReset: utils.CalculateReset(&limits[1].Limit.Unit, timeSource, false, time.Thursday, 0)},
+			{Code: pb.RateLimitResponse_OK, CurrentLimit: limits[2].Limit, LimitRemaining: 11, DurationUntilReset: utils.CalculateReset(&limits[2].Limit.Unit, timeSource, false, time.Thursday, 0)},
+		},
+		cache.DoLimit(context.Background(), request, limits),
+	)
+	assert.Equal(uint64(1), limits[0].Stats.OverLimit.Value())
+	assert.Equal(uint64(0), limits[0].Stats.WithinLimit.Value())
+	assert.Equal(uint64(1), limits[1].Stats.OverLimit.Value())
+	assert.Equal(uint64(0), limits[2].Stats.OverLimit.Value())
+	assert.Equal(uint64(1), limits[2].Stats.WithinLimit.Value())
+}
+
+func TestZeroLimitCheckOnlySkipsRedis(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, false, false, time.Thursday, 0)
+
+	// A hits_addend of 0 is over the limit too. No calls to redis are expected.
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	request := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", [][][2]string{{{"key", "value"}}}, []uint64{0})
+	limits := []*config.RateLimit{
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key_value"), false, false, false, "", nil, false),
+	}
+
+	for i := 0; i < 2; i++ {
+		result := cache.DoLimit(context.Background(), request, limits)
+		assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	}
+	assert.Equal(uint64(0), limits[0].Stats.TotalHits.Value())
+	assert.Equal(uint64(0), limits[0].Stats.OverLimit.Value())
+}
+
+func TestZeroLimitNegativeHitsStillGoToRedis(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, false, false, time.Thursday, 0)
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).AnyTimes()
+	client.EXPECT().PipeAppendWithRoutingKey(gomock.Any(), "domain_key_value_1234", gomock.Any(), "EVAL", limiter.DecrementScript, 1, "domain_key_value_1234", uint64(2), int64(1)).SetArg(2, uint64(0)).DoAndReturn(pipeAppendWithRoutingKey)
+	client.EXPECT().PipeDo(gomock.Any(), gomock.Any()).Return(nil)
+
+	request := common.NewRateLimitRequestWithNegativeHits(
+		"domain", [][][2]string{{{"key", "value"}}}, []uint64{2}, []bool{true})
+	limits := []*config.RateLimit{config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, false, false, "", nil, false)}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+	assert.Equal(pb.RateLimitResponse_OK, result[0].Code)
+	assert.Equal(uint64(2), limits[0].Stats.TotalNegativeHits.Value())
+	assert.Equal(uint64(0), limits[0].Stats.OverLimit.Value())
+}
+
+func TestZeroLimitSkipsPerSecondRedis(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	// No calls to either redis client are expected.
+	client := mock_redis.NewMockClient(controller)
+	perSecondClient := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, perSecondClient, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, false, false, time.Thursday, 0)
+
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).AnyTimes()
+	request := common.NewRateLimitRequest("domain", [][][2]string{{{"key", "value"}}}, 1)
+	limits := []*config.RateLimit{config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, false, false, "", nil, false)}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	assert.Equal(uint64(1), limits[0].Stats.OverLimit.Value())
+}
+
+func TestZeroLimitQuotaModeCheckSkipsRedis(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	// No calls to redis are expected.
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, true, false, time.Thursday, 0)
+
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	request := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", [][][2]string{{{"key", "value"}}, {{"zero", "hits"}}, {{"shadow", "value"}}}, []uint64{1, 0, 1})
+	request.QuotaMode = pb.QuotaMode_CHECK
+	limits := []*config.RateLimit{
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key_value"), false, false, false, "", nil, false),
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("zero_hits"), false, false, false, "", nil, false),
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("shadow_value"), false, true, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[1].Code)
+	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
+	// CHECK does not change the stats.
+	for i, limit := range limits {
+		assert.Equal(limit.Limit, result[i].CurrentLimit)
+		assert.Equal(uint32(0), result[i].LimitRemaining)
+		assert.Equal(uint64(0), limit.Stats.TotalHits.Value())
+		assert.Equal(uint64(0), limit.Stats.OverLimit.Value())
+		assert.Equal(uint64(0), limit.Stats.ShadowMode.Value())
+	}
+}
+
+func TestZeroLimitQuotaModeConsumeSkipsRedis(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+
+	client := mock_redis.NewMockClient(controller)
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	statsStore := gostats.NewStore(gostats.NewNullSink(), false)
+	sm := stats.NewMockStatManager(statsStore)
+	cache := redis.NewFixedRateLimitCacheImpl(client, nil, timeSource, rand.New(rand.NewSource(1)), 0, nil, 0.8, "", sm, true, false, time.Thursday, 0)
+
+	// Only the key with a non-zero limit is sent to redis, and CONSUME still adds all of its hits.
+	timeSource.EXPECT().UnixNow().Return(int64(1000000)).AnyTimes()
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "INCRBY", "domain_other_value_997200", uint64(3)).SetArg(1, uint64(5)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeAppend(gomock.Any(), gomock.Any(), "EXPIRE", "domain_other_value_997200", int64(3600)).DoAndReturn(pipeAppend)
+	client.EXPECT().PipeDo(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	request := common.NewRateLimitRequestWithPerDescriptorHitsAddend("domain", [][][2]string{{{"key", "value"}}, {{"zero", "hits"}}, {{"other", "value"}}}, []uint64{2, 0, 3})
+	request.QuotaMode = pb.QuotaMode_CONSUME
+	limits := []*config.RateLimit{
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("key_value"), false, false, false, "", nil, false),
+		config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("zero_hits"), false, false, false, "", nil, false),
+		config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_HOUR, sm.NewStats("other_value"), false, false, false, "", nil, false),
+	}
+
+	result := cache.DoLimit(context.Background(), request, limits)
+
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[0].Code)
+	assert.Equal(uint64(2), limits[0].Stats.TotalHits.Value())
+	assert.Equal(uint64(2), limits[0].Stats.OverLimit.Value())
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, result[1].Code)
+	assert.Equal(uint64(0), limits[1].Stats.OverLimit.Value())
+	assert.Equal(pb.RateLimitResponse_OK, result[2].Code)
+	assert.Equal(uint32(5), result[2].LimitRemaining)
+}

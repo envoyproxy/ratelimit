@@ -92,6 +92,12 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 			continue
 		}
 
+		// A limit of 0 is always over the limit, so there is no need to fetch or increment the key.
+		if this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
+			logger.Debugf("cache key has a limit of 0, not passing to memcached: %s", cacheKey.Key)
+			continue
+		}
+
 		// Negative hits and CONSUME skip the over-limit check so updates always execute.
 		if hitsAddends[i].IsNegative || isConsume {
 			keysToGet = append(keysToGet, cacheKey.Key)
@@ -133,6 +139,7 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 	}
 
 	for i, cacheKey := range cacheKeys {
+		isAlwaysOverLimit := this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i])
 
 		rawMemcacheValue, ok := memcacheValues[cacheKey.Key]
 		var limitBeforeIncrease uint64
@@ -147,7 +154,10 @@ func (this *rateLimitMemcacheImpl) DoLimit(
 
 		if isCheck {
 			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForCheck(
-				cacheKey.Key, limits[i], limitBeforeIncrease, hitsAddends[i].Value, isOverLimitWithLocalCache[i])
+				cacheKey.Key, limits[i], limitBeforeIncrease, hitsAddends[i].Value, isOverLimitWithLocalCache[i] || isAlwaysOverLimit)
+		} else if isAlwaysOverLimit {
+			responseDescriptorStatuses[i] = this.baseRateLimiter.GetResponseDescriptorStatusForZeroLimit(
+				limits[i], hitsAddends[i].Value)
 		} else if hitsAddends[i].IsNegative {
 			// Predict the post-decrement value (guard against uint64 underflow).
 			var limitAfterDecrease uint64
@@ -200,7 +210,8 @@ func (this *rateLimitMemcacheImpl) increaseAsync(cacheKeys []limiter.CacheKey, i
 ) {
 	defer this.waitGroup.Done()
 	for i, cacheKey := range cacheKeys {
-		if cacheKey.Key == "" || isOverLimitWithLocalCache[i] || (skipZeroHits && hitsAddends[i].Value == 0) {
+		if cacheKey.Key == "" || isOverLimitWithLocalCache[i] || (skipZeroHits && hitsAddends[i].Value == 0) ||
+			this.baseRateLimiter.IsAlwaysOverLimit(limits[i], hitsAddends[i]) {
 			continue
 		}
 

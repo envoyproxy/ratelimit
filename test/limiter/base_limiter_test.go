@@ -663,3 +663,81 @@ func TestGetResponseDescriptorStatusForNegativeHitsEvictsLocalCache(t *testing.T
 		})
 	}
 }
+
+func TestIsAlwaysOverLimit(t *testing.T) {
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	baseRateLimit := limiter.NewBaseRateLimit(nil, nil, 3600, nil, 0.8, "", sm, false, time.Thursday, 0)
+	zero := config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("zero"), false, false, false, "", nil, false)
+	ten := config.NewRateLimit(10, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("ten"), false, false, false, "", nil, false)
+	unlimited := config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_UNKNOWN, sm.NewStats("unlimited"), true, false, false, "", nil, false)
+
+	for _, tc := range []struct {
+		name       string
+		limit      *config.RateLimit
+		hitsAddend utils.HitsAddend
+		expected   bool
+	}{
+		{"zero limit with a positive hit", zero, utils.HitsAddend{Value: 1}, true},
+		{"zero limit with several hits", zero, utils.HitsAddend{Value: 5}, true},
+		{"zero limit check only", zero, utils.HitsAddend{Value: 0}, true},
+		{"zero limit negative hit", zero, utils.HitsAddend{Value: 1, IsNegative: true}, false},
+		{"non-zero limit", ten, utils.HitsAddend{Value: 1}, false},
+		{"unlimited", unlimited, utils.HitsAddend{Value: 1}, false},
+		{"no limit", nil, utils.HitsAddend{Value: 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, baseRateLimit.IsAlwaysOverLimit(tc.limit, tc.hitsAddend))
+		})
+	}
+}
+
+func TestGetResponseStatusForZeroLimit(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	timeSource.EXPECT().UnixNow().Return(int64(1234)).AnyTimes()
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	localCache := freecache.NewCache(100)
+	sm := mockstats.NewMockStatManager(statsStore)
+	baseRateLimit := limiter.NewBaseRateLimit(timeSource, nil, 3600, localCache, 0.8, "", sm, false, time.Thursday, 0)
+	limit := config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, false, false, "", nil, false)
+
+	responseStatus := baseRateLimit.GetResponseDescriptorStatusForZeroLimit(limit, 3)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, responseStatus.GetCode())
+	assert.Equal(uint32(0), responseStatus.GetLimitRemaining())
+	assert.Equal(limit.Limit, responseStatus.GetCurrentLimit())
+	assert.Equal(utils.CalculateReset(&limit.Limit.Unit, timeSource, false, time.Thursday, 0), responseStatus.GetDurationUntilReset())
+	assert.Equal(uint64(3), limit.Stats.OverLimit.Value())
+	assert.Equal(uint64(0), limit.Stats.OverLimitWithLocalCache.Value())
+	assert.Equal(uint64(0), limit.Stats.NearLimit.Value())
+	assert.Equal(uint64(0), limit.Stats.WithinLimit.Value())
+	assert.Equal(uint64(0), limit.Stats.ShadowMode.Value())
+	// Local cache should not have been populated.
+	assert.Equal(int64(0), localCache.EntryCount())
+
+	// A hits_addend of 0 is also over the limit.
+	responseStatus = baseRateLimit.GetResponseDescriptorStatusForZeroLimit(limit, 0)
+	assert.Equal(pb.RateLimitResponse_OVER_LIMIT, responseStatus.GetCode())
+	assert.Equal(uint64(3), limit.Stats.OverLimit.Value())
+}
+
+func TestGetResponseStatusForZeroLimitShadowMode(t *testing.T) {
+	assert := assert.New(t)
+	controller := gomock.NewController(t)
+	defer controller.Finish()
+	timeSource := mock_utils.NewMockTimeSource(controller)
+	timeSource.EXPECT().UnixNow().Return(int64(1234))
+	statsStore := stats.NewStore(stats.NewNullSink(), false)
+	sm := mockstats.NewMockStatManager(statsStore)
+	baseRateLimit := limiter.NewBaseRateLimit(timeSource, nil, 3600, nil, 0.8, "", sm, false, time.Thursday, 0)
+	limit := config.NewRateLimit(0, pb.RateLimitResponse_RateLimit_SECOND, sm.NewStats("key_value"), false, true, false, "", nil, false)
+
+	responseStatus := baseRateLimit.GetResponseDescriptorStatusForZeroLimit(limit, 2)
+	assert.Equal(pb.RateLimitResponse_OK, responseStatus.GetCode())
+	assert.Equal(uint32(0), responseStatus.GetLimitRemaining())
+	assert.Equal(limit.Limit, responseStatus.GetCurrentLimit())
+	assert.Equal(uint64(2), limit.Stats.OverLimit.Value())
+	assert.Equal(uint64(2), limit.Stats.ShadowMode.Value())
+}
