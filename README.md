@@ -1532,6 +1532,24 @@ configured address and reaches the current master. The failing command still ret
 to the caller; only the connection handling changes. Applies to both the main and the
 per-second Redis clients.
 
+## Recovering when all Redis Cluster nodes are replaced
+
+1. `REDIS_CLUSTER_RESEED_AFTER_FAILURES` : (default is `3`)
+
+With `REDIS_TYPE=cluster` (or `REDIS_PERSECOND_TYPE=cluster`), ratelimit refreshes the cluster
+topology every 5 seconds by asking a node it already knows for `CLUSTER SLOTS`. The configured
+URLs are only used to discover the cluster at startup. When every node is replaced at the same
+time with new addresses, as happens on Kubernetes when all Pods of a cluster that announces Pod
+IPs restart at once, no known node is left to ask and the topology can never be refreshed again.
+
+After `REDIS_CLUSTER_RESEED_AFTER_FAILURES` consecutive failed topology refreshes, ratelimit
+discovers the cluster again from the configured URLs, resolving their host names again, and
+switches to it. The previous client is closed one refresh interval later. If discovery fails,
+it keeps the previous client and tries again after the next failed refresh. Set it to `0` to
+disable this and leave topology refreshes to the Redis client library. Applies to both the main
+and the per-second Redis clients. Point the URL at an address that always leads to the current
+nodes, such as a (headless) Kubernetes Service.
+
 ## Redis failover and unresponsive Redis
 
 A Redis failover, or any event that makes Redis stop answering without closing its connections (a managed Redis that moves the primary behind the same IP, a network partition, a node that hangs), leaves ratelimit's connections open with no reply coming. Ratelimit handles it in layers, from the fastest to the slowest:

@@ -234,6 +234,14 @@ type clientOptions struct {
 	healthCheckInterval         time.Duration
 	healthCheckFailureThreshold int
 	healthComponent             string
+	// clusterReseedAfterFailures makes a cluster client re-discover the
+	// cluster from its seed URLs after this many consecutive failed topology
+	// syncs (see reseedingCluster). 0 leaves topology syncs to radix, which
+	// never goes back to the seed URLs.
+	clusterReseedAfterFailures int
+	// clusterSyncInterval is the topology sync interval when
+	// clusterReseedAfterFailures is set. 0 uses defaultClusterSyncInterval.
+	clusterSyncInterval time.Duration
 }
 
 func newClientImpl(ctx context.Context, scope stats.Scope, useTls bool, auth, redisSocketType, redisType, url string, poolSize int,
@@ -389,7 +397,22 @@ func newClientImpl(ctx context.Context, scope stats.Scope, useTls bool, auth, re
 			clusterConfig := radix.ClusterConfig{
 				PoolConfig: poolConfig,
 			}
-			client, err = clusterConfig.New(ctx, urls)
+			if opts.clusterReseedAfterFailures <= 0 {
+				client, err = clusterConfig.New(ctx, urls)
+				break
+			}
+			// Sync the topology ourselves, so we can go back to the seed
+			// URLs when every known node is gone.
+			clusterConfig.SyncEvery = -1
+			newCluster := func(ctx context.Context) (syncClient, error) {
+				return clusterConfig.New(ctx, urls)
+			}
+			var initial syncClient
+			if initial, err = newCluster(ctx); err == nil {
+				logger.Warnf("Redis cluster %s: re-discovering the cluster from its seed URLs after %d consecutive failed topology syncs", maskedUrl, opts.clusterReseedAfterFailures)
+				client = newReseedingCluster(initial, newCluster, opts.clusterSyncInterval, timeout,
+					opts.clusterReseedAfterFailures, maskedUrl)
+			}
 		case "sentinel":
 			urls := strings.Split(url, ",")
 			sentinelDialer := createDialer(timeout, sentinelClientOptions(opts), useTls, tlsConfig, sentinelAuth, fmt.Sprintf("sentinel(%s)", maskedUrl))

@@ -35,6 +35,8 @@ func NewRateLimiterCacheImplFromSettings(ctx context.Context, s settings.Setting
 				healthCheckInterval:         s.RedisHealthCheckPingInterval,
 				healthCheckFailureThreshold: s.RedisHealthCheckFailureThreshold,
 				healthComponent:             server.RedisPerSecondPingHealthComponentName,
+
+				clusterReseedAfterFailures: s.RedisClusterReseedAfterFailures,
 			})
 		closer.Closers = append(closer.Closers, perSecondPool)
 	}
@@ -55,6 +57,8 @@ func NewRateLimiterCacheImplFromSettings(ctx context.Context, s settings.Setting
 			healthCheckInterval:         s.RedisHealthCheckPingInterval,
 			healthCheckFailureThreshold: s.RedisHealthCheckFailureThreshold,
 			healthComponent:             server.RedisPingHealthComponentName,
+
+			clusterReseedAfterFailures: s.RedisClusterReseedAfterFailures,
 		})
 	closer.Closers = append(closer.Closers, otherPool)
 

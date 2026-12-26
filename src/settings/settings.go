@@ -254,6 +254,12 @@ type Settings struct {
 	// until they reconnect; enabling this makes the pool recover automatically. Applies to
 	// both the main and the per-second Redis clients.
 	RedisCloseConnectionOnReadOnlyError bool `envconfig:"REDIS_CLOSE_CONNECTION_ON_READONLY_ERROR" default:"false"`
+	// RedisClusterReseedAfterFailures makes Redis Cluster clients (main and
+	// per-second) re-discover the cluster from the configured URLs after this
+	// many consecutive failed topology syncs (one every 5s). Without it, a
+	// client whose known cluster nodes were all replaced with new addresses at
+	// the same time never recovers. 0 disables it.
+	RedisClusterReseedAfterFailures int `envconfig:"REDIS_CLUSTER_RESEED_AFTER_FAILURES" default:"3"`
 	// RedisTimeout sets the timeout for Redis connection and I/O operations.
 	// Reads and writes use it too unless RedisIoTimeout is set.
 	RedisTimeout time.Duration `envconfig:"REDIS_TIMEOUT" default:"10s"`
