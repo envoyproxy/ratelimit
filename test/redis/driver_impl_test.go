@@ -12,6 +12,8 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	stats "github.com/lyft/gostats"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/envoyproxy/ratelimit/src/redis"
@@ -116,6 +118,30 @@ func testNewClientImpl(t *testing.T, pipelineWindow time.Duration, pipelineLimit
 func TestNewClientImpl(t *testing.T) {
 	t.Run("WithPipelineWindow", testNewClientImpl(t, 2*time.Millisecond, 2))
 	t.Run("WithoutPipelineWindow", testNewClientImpl(t, 0, 0))
+}
+
+func TestNewClientImplMasksCredentialsInLogs(t *testing.T) {
+	for _, redisType := range []string{"single", "cluster"} {
+		t.Run(redisType, func(t *testing.T) {
+			redisSrv := mustNewRedisServer()
+			defer redisSrv.Close()
+			redisSrv.RequireUserAuth("default", "s3cret")
+
+			saved := logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
+			defer logrus.StandardLogger().ReplaceHooks(saved)
+			hook := logtest.NewLocal(logrus.StandardLogger())
+
+			statsStore := stats.NewStore(stats.NewNullSink(), false)
+			url := "redis://default:s3cret@" + redisSrv.Addr()
+			client := redis.NewClientImpl(context.Background(), statsStore, false, "default:s3cret", "tcp", redisType, url, 1, 0, 0, nil, false, nil, 10*time.Second, "", "", time.Second, 30*time.Second, 100*time.Millisecond, false)
+			defer client.Close()
+
+			assert.NotEmpty(t, hook.AllEntries())
+			for _, entry := range hook.AllEntries() {
+				assert.NotContains(t, entry.Message, "s3cret")
+			}
+		})
+	}
 }
 
 func TestNewClientImplCloseConnectionOnReadOnlyError(t *testing.T) {
